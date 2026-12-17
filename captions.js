@@ -31,7 +31,7 @@ export function parseTracks(html) {
 }
 
 async function fetchText(url) {
-  const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(6500) });
+  const response = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(6500) });
   if (!response.ok) throw Error("یوتیوب دریافت زیرنویس را نپذیرفت.");
   return response.text();
 }
@@ -76,7 +76,7 @@ async function nativeTranscript(key, id, lang) {
   if (lang) params.set("lang", lang);
   const root = "https://api.supadata.ai/v1/transcript";
   const signal = AbortSignal.timeout(8500);
-  const options = { signal, redirect: "error", headers: { "x-api-key": key } };
+  const options = { signal, redirect: "manual", headers: { "x-api-key": key } };
   let response = await fetch(root + "?" + params, options);
   if (!response.ok) throw Error("دریافت زیرنویس از مسیر پشتیبان ممکن نشد.");
   let data = await response.json();

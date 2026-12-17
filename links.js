@@ -52,7 +52,7 @@ export function links(text) {
 }
 
 export async function publicVideos(item) {
-  const response = await fetch(item.page, { redirect: "error", signal: AbortSignal.timeout(5500) });
+  const response = await fetch(item.page, { redirect: "manual", signal: AbortSignal.timeout(5500) });
   if (!response.ok) return [];
   const html = await response.text();
   if (item.clip || item.live) {
