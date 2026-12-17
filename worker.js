@@ -1,17 +1,15 @@
-// ============================================================
-//  Telegram Bot on Cloudflare Worker — YouTube Analyzer
-//  Gemini 3.5 Flash · Admin access control · Analytics & Usage Stats
-// ============================================================
-
+import { captions } from "./captions.js";
+import { videoPattern, links, publicVideos, canonical } from "./links.js";
+import { analyzeVideo, checkKeys, models, settings } from "./gemini.js";
 // متغیرهای پیکربندی و اعتبارسنجی (به صورت خودکار از Cloudflare Secrets یا .dev.vars بارگذاری می‌شوند)
 let TELEGRAM_TOKEN = "";
 let ADMIN_ID = 0;
 let GEMINI_KEYS = [];
 
 function setupConfig(env) {
-  if (!env) return;
-  if (env.TELEGRAM_TOKEN) TELEGRAM_TOKEN = env.TELEGRAM_TOKEN;
-  if (env.ADMIN_ID) ADMIN_ID = parseInt(env.ADMIN_ID, 10) || 0;
+  TELEGRAM_TOKEN = env.TELEGRAM_TOKEN || "";
+  ADMIN_ID = Number(env.ADMIN_ID) || 0;
+  GEMINI_KEYS = [];
   if (env.GEMINI_KEYS) {
     if (Array.isArray(env.GEMINI_KEYS)) {
       GEMINI_KEYS = env.GEMINI_KEYS;
@@ -26,18 +24,29 @@ function setupConfig(env) {
   }
 }
 
-// ترتیب مدل‌ها: اولویت با مدل‌های تست‌شده، فوق‌سریع و پایدار بدون خطای ۵۰۳
-const GEMINI_MODELS = [
-  "gemini-3.5-flash-lite",    // نسخه ۳.۵ لایت فوق‌سریع و پایدار (پاسخ در کمتر از ۱ ثانیه)
-  "gemini-3.1-flash-lite",    // نسخه ۳.۱ لایت بسیار پایدار و بدون افت سرعت
-  "gemini-3.5-flash",         // نسخه ۳.۵ با دقت و کیفیت بالا
-];
+async function sendDocument(chatId, filename, text, caption) {
+  const body = new FormData();
+  body.set("chat_id", String(chatId));
+  body.set("caption", caption);
+  body.set("document", new Blob([text], { type: "text/plain;charset=utf-8" }), filename);
+  const res = await fetch(TG("sendDocument"), { method: "POST", body });
+  return res.json();
+}
 
-const MODEL_LABELS = {
-  "gemini-3.5-flash-lite": "Google Gemini 3.5 Flash Lite",
-  "gemini-3.1-flash-lite": "Google Gemini 3.1 Flash Lite",
-  "gemini-3.5-flash": "Google Gemini 3.5 Flash",
-};
+function parseUserId(text) {
+  const normalized = text.replace(/[۰-۹٠-٩]/g, ch => String(ch.charCodeAt(0) & 15));
+  return /^\d+$/.test(normalized) && Number.isSafeInteger(Number(normalized)) ? Number(normalized) : 0;
+}
+
+async function revoked(env, id) {
+  return id !== ADMIN_ID && !!(await env.BOT_KV.get("revoked_" + id));
+}
+
+async function removeMember(env, id) {
+  if (!id || id === ADMIN_ID) throw Error("شناسه غیرمجاز");
+  await env.BOT_KV.put("revoked_" + id, "1");
+  await setAllowedUsers(env, (await getAllowedUsers(env)).filter(uid => uid !== id));
+}
 
 // ─── Telegram API helpers ────────────────────────────────────
 const TG = (method) => `https://api.telegram.org/bot${TELEGRAM_TOKEN}/${method}`;
@@ -97,6 +106,7 @@ async function setAllowedUsers(env, users) {
 
 async function isAllowed(env, userId) {
   if (userId === ADMIN_ID) return true;
+  if (await revoked(env, userId)) return false;
   const users = await getAllowedUsers(env);
   return users.includes(userId);
 }
@@ -127,7 +137,7 @@ async function recordUsage(env, userId, userName, userUsername, videoTitle) {
 
   data.history = data.history || [];
   data.history.unshift({
-    time: new Date().toISOString(),
+    time: new Date().toISOString(), title: videoTitle,
   });
   if (data.history.length > 5) data.history = data.history.slice(0, 5);
 
@@ -403,19 +413,19 @@ async function setRegistrationOpen(env, open) {
 // ─── همگام‌سازی بیوگرافی و منوی دستورات ربات در تلگرام ──────────
 async function syncBotProfile() {
   try {
-    await tgCall("setMyDescription", {
+    const result406 = await tgCall("setMyDescription", {
       description:
         "🎬 به ربات تحلیلگر هوشمند ویدیوهای یوتیوب خوش آمدید!\n\n" +
         "با این ربات بدون نیاز به دانلود یا تماشای کامل ویدیوهای طولانی، در چند ثانیه به محتوا، چکیده، شرح صحنه‌به‌صحنه با تایم‌استمپ دقیق کلیک‌پذیر و نکات کلیدی هر ویدیو به زبان فارسی دسترسی پیدا کنید.\n\n" +
         "برای شروع، کافیست دکمه Start را لمس کنید.",
     });
 
-    await tgCall("setMyShortDescription", {
+    const result413 = await tgCall("setMyShortDescription", {
       short_description:
         "🎬 تحلیل، خلاصه‌سازی و شرح صحنه‌به‌صحنه ویدیوهای یوتیوب به زبان فارسی با هوش مصنوعی Google Gemini",
     });
 
-    await tgCall("setMyCommands", {
+    const result418 = await tgCall("setMyCommands", {
       commands: [
         { command: "start", description: "شروع به کار و منوی اصلی" },
         { command: "help", description: "راهنمای استفاده و معرفی حالات تحلیل" },
@@ -424,107 +434,44 @@ async function syncBotProfile() {
         { command: "admin", description: "ورود به پنل مدیریت (مخصوص ادمین)" },
       ],
     });
-    return true;
+    return result406.ok && result413.ok && result418.ok;
   } catch {
     return false;
   }
 }
 
 // ─── مانیتورینگ سهمیه و مصرف روزانه کلیدها ───────────────────
-async function recordKeyUsage(env, keyIndex, model) {
+function usageDay() {
+  return new Date().toLocaleDateString("sv-SE", { timeZone: "America/Los_Angeles" });
+}
+
+async function recordKeyUsage(env, result) {
+  const key = "usage_v2_" + usageDay() + "_" + result.keyIndex;
   try {
-    const today = new Date().toISOString().slice(0, 10);
-    const key = `quota_${today}_key_${keyIndex}`;
-    const totalKey = `quota_${today}_total`;
-    const current = parseInt((await env.BOT_KV.get(key)) || "0");
-    const currentTotal = parseInt((await env.BOT_KV.get(totalKey)) || "0");
-    // ذخیره آمار تا ۷ روز در KV
-    await env.BOT_KV.put(key, String(current + 1), { expirationTtl: 604800 });
-    await env.BOT_KV.put(totalKey, String(currentTotal + 1), { expirationTtl: 604800 });
-  } catch {}
+    const counts = JSON.parse(await env.BOT_KV.get(key) || "{}");
+    const row = counts[result.model] ||= { successes: 0, tokens: 0 };
+    row.successes++;
+    row.tokens += result.usage?.totalTokenCount || 0;
+    await env.BOT_KV.put(key, JSON.stringify(counts), { expirationTtl: 604800 });
+  } catch { /* Analytics must not prevent delivery. */ }
 }
 
 async function getQuotaReport(env) {
-  const today = new Date().toISOString().slice(0, 10);
-  const totalKey = `quota_${today}_total`;
-  const totalToday = parseInt((await env.BOT_KV.get(totalKey)) || "0");
-
-  const DAILY_LIMIT_PER_KEY = 1500; // سقف رسمی پلن رایگان گوگل استودیو برای هر کلید در روز
-  const TOTAL_DAILY_LIMIT = DAILY_LIMIT_PER_KEY * GEMINI_KEYS.length; // ۴۵۰۰ درخواست در روز
-
-  let report = `📊 <b>داشبورد سهمیه و ظرفیت کلیدهای هوش مصنوعی:</b>\n\n` +
-    `📅 تاریخ: <code>${today}</code> (${new Date().toLocaleDateString("fa-IR")})\n` +
-    `📈 مجموع درخواست‌های امروز: <b>${totalToday}</b> از <b>${TOTAL_DAILY_LIMIT}</b>\n`;
-
-  const totalPercent = Math.min(100, (totalToday / TOTAL_DAILY_LIMIT) * 100).toFixed(1);
-  const totalRemaining = Math.max(0, TOTAL_DAILY_LIMIT - totalToday);
-  report += `📊 درصد مصرف کل: <b>${totalPercent}%</b> (باقی‌مانده: <b>${totalRemaining}</b> ویدیو)\n\n` +
-    `🔑 <b>وضعیت تفکیکی کلیدها:</b>\n`;
-
-  for (let i = 0; i < GEMINI_KEYS.length; i++) {
-    const keyIndex = i + 1;
-    const used = parseInt((await env.BOT_KV.get(`quota_${today}_key_${keyIndex}`)) || "0");
-    const remaining = Math.max(0, DAILY_LIMIT_PER_KEY - used);
-    const percent = Math.min(100, (used / DAILY_LIMIT_PER_KEY) * 100).toFixed(1);
-
-    let tag = "🟩";
-    if (percent > 80) tag = "🟥";
-    else if (percent > 50) tag = "🟨";
-
-    report += `\n${tag} <b>کلید ${keyIndex}:</b>\n` +
-      `   • مصرف: <b>${used}</b> / ${DAILY_LIMIT_PER_KEY} درخواست (${percent}%)\n` +
-      `   • باقی‌مانده: <b>${remaining}</b> درخواست\n`;
-  }
-
-  report += `\n⚡️ <b>ظرفیت لحظه‌ای و سرعت (RPM):</b>\n` +
-    `• سقف مجاز: <b>${15 * GEMINI_KEYS.length} درخواست/دقیقه</b> (۱۵ تا به ازای هر کلید)\n` +
-    `• مدل‌های فعال:\n  ▫️ <code>${GEMINI_MODELS.join("</code>\n  ▫️ <code>")}</code>\n\n` +
-    `💡 <i>سهمیه روزانه گوگل ساعت ۰۳:۳۰ بامداد ایران صفر و مجدداً شارژ می‌شود.</i>`;
-
-  return report;
-}
-
-async function testKeysHealth() {
-  const promises = GEMINI_KEYS.map(async (key, i) => {
-    // ابتدا با مدل فوق‌سریع ۳.۵ تست می‌شود و در صورت ترافیک بالا (۵۰۳)، به ۳.۱ سوئیچ می‌شود
-    const modelsToTry = [GEMINI_MODELS[0], GEMINI_MODELS[1]];
-    let lastErr = null;
-
-    for (const testModel of modelsToTry) {
-      const start = Date.now();
-      try {
-        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${testModel}:generateContent?key=${key}`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          signal: AbortSignal.timeout(12000),
-          body: JSON.stringify({ contents: [{ parts: [{ text: "ping" }] }] }),
-        });
-        const latency = Date.now() - start;
-
-        if (res.ok) {
-          const modelTag = testModel === GEMINI_MODELS[0] ? "3.5 Lite" : "3.1 Lite (پشتیبان)";
-          return `✅ <b>کلید ${i + 1}:</b> متصل و سالم (مدل ${modelTag} - پاسخ: ${latency}ms)`;
-        }
-
-        const d = await res.json().catch(() => ({}));
-        const errMsg = d?.error?.message || "نامشخص";
-        // اگر خطای ترافیک بالا (503) بود، مدل بعدی تست شود
-        if (res.status === 503) {
-          lastErr = `ترافیک موقت سرورهای گوگل (503)`;
-          continue;
-        }
-        return `⚠️ <b>کلید ${i + 1}:</b> خطا (${res.status}) - ${escapeHtml(errMsg)}`;
-      } catch (e) {
-        lastErr = e.name === "TimeoutError" || e.message?.includes("timeout")
-          ? "تایم‌اوت موقت شبکه"
-          : e.message;
-      }
+  const day = usageDay();
+  const prefs = await settings(env);
+  const rows = ["📊 <b>مصرف ثبت‌شده ربات</b> · " + day + " (وقت اقیانوس آرام)",
+    "مدل اصلی: " + models[prefs.primary], "تعداد کلیدها: " + GEMINI_KEYS.length];
+  for (let i = 1; i <= Math.min(20, GEMINI_KEYS.length); i++) {
+    const counts = JSON.parse(await env.BOT_KV.get("usage_v2_" + day + "_" + i) || "{}");
+    rows.push("کلید " + i);
+    for (const model of Object.values(models)) {
+      if (counts[model]) rows.push(model + " · " + counts[model].successes + " پاسخ · " + counts[model].tokens + " توکن");
     }
-    return `❌ <b>کلید ${i + 1}:</b> قطعی یا تایم‌اوت (${lastErr})`;
-  });
-
-  const results = await Promise.all(promises);
-  return results.join("\n");
+    if (!Object.keys(counts).length) rows.push("بدون پردازش ثبت‌شده");
+  }
+  rows.push("آمار تقریبی تا ۲۰ کلید، فقط پاسخ‌های موفق بدون کش. سهمیه هر پروژه را در " +
+    '<a href="https://aistudio.google.com/rate-limit">Google AI Studio</a> ببینید.');
+  return rows.join("\n");
 }
 
 // ─── کش کردن تحلیل‌ها در KV برای صفر کردن مصرف توکن ─────────
@@ -584,12 +531,31 @@ function mainUserKeyboard(isAdmin, donateLink = null) {
   return { inline_keyboard: rows };
 }
 
-async function adminKeyboard(env, donateLink = null) {
-  const wlOn = await isWhitelistEnabled(env);
-  const regOpen = await isRegistrationOpen(env);
-  const users = await getAllowedUsers(env);
+async function adminPanel(env, chatId, msgId, flags = {}) {
+  const [users, donate, blocked, total, today, prefs] = await Promise.all([
+    getAllowedUsers(env), getDonateLink(env), getBlockedUsers(env),
+    getTotalStarts(env), getTodayStarts(env), settings(env),
+  ]);
+  const text = [
+    "⚙️ <b>مدیریت ربات</b>",
+    "اعضا " + users.length + " · ربات را مسدود کرده‌اند " + blocked.length,
+    "شروع امروز " + today + " · مجموع " + total,
+    "مدل اصلی " + models[prefs.primary],
+    "تحلیل " + (prefs.enabled ? "روشن" : "خاموش") + " · زیرنویس " + (prefs.subtitles ? "روشن" : "خاموش"),
+    "دریافت پشتیبان زیرنویس " + (env.SUPADATA_API_KEY ? "فعال" : "تنظیم نشده"),
+    "کلیدهای Gemini " + GEMINI_KEYS.length,
+  ].join("\n");
+  const extra = { reply_markup: await adminKeyboard(env, donate, { ...flags, users }) };
+  return msgId ? editMessage(chatId, msgId, text, extra) : sendMessage(chatId, text, extra);
+}
+
+async function adminKeyboard(env, donateLink = null, flags = {}) {
+  const wlOn = flags.wlOn ?? await isWhitelistEnabled(env);
+  const regOpen = flags.regOpen ?? await isRegistrationOpen(env);
+  const users = flags.users ?? await getAllowedUsers(env);
 
   const rows = [
+    [{ text: "🎛 تنظیمات هوش مصنوعی و زیرنویس", callback_data: "admin_ai" }],
     [
       {
         text: wlOn ? "🛡 تایید عضویت: [روشن ✅]" : "🛡 تایید عضویت: [خاموش ❌]",
@@ -630,20 +596,49 @@ async function adminKeyboard(env, donateLink = null) {
 }
 
 // ─── YouTube Helpers ─────────────────────────────────────────
-function extractYouTubeUrl(text) {
-  const patterns = [
-    /(?:https?:\/\/)?(?:www\.|m\.)?youtube\.com\/watch\?v=([\w-]+)/i,
-    /(?:https?:\/\/)?youtu\.be\/([\w-]+)/i,
-    /(?:https?:\/\/)?(?:www\.)?youtube\.com\/shorts\/([\w-]+)/i,
-    /(?:https?:\/\/)?(?:www\.)?youtube\.com\/embed\/([\w-]+)/i,
-  ];
-  for (const p of patterns) {
-    const m = text.match(p);
-    if (m) {
-      return { url: `https://www.youtube.com/watch?v=${m[1]}`, videoId: m[1] };
+async function videoCard(env, chatId, ytInfo) {
+    await sendTyping(chatId);
+    const prefs = await settings(env);
+    if (!prefs.enabled && !prefs.subtitles) return sendMessage(chatId, "امکانات ویدیو موقتاً غیرفعال است.");
+    const meta = await getYouTubeMeta(ytInfo.videoId) || { title: ytInfo.videoId };
+
+    let card = `🎬 <b>ویدیو یوتیوب دریافت شد!</b>\n\n` +
+      `<blockquote expandable>📌 <b>${escapeHtml(meta.title)}</b>\n`;
+    if (meta.author) card += `👤 <i>${escapeHtml(meta.author)}</i>\n`;
+    if (meta.duration > 0) card += `⏳ مدت زمان: <b>${formatDuration(meta.duration)}</b>\n`;
+    card += `🔗 <a href="${ytInfo.url}">مشاهده مستقیم در یوتیوب</a></blockquote>\n\n`;
+
+    card += "گزینه مورد نظر را انتخاب کن.";
+    const rows = [];
+    if (prefs.enabled) {
+      rows.push(...[["quick","⚡ خلاصه سریع"],["full","🔍 تحلیل کامل"],["desc","⏱ شرح صحنه‌ها"]]
+        .map(([mode,label]) => [{ text: label, callback_data: "act_" + mode + "_" + ytInfo.videoId }]));
     }
+    if (prefs.subtitles) rows.push(subtitleRow(ytInfo.videoId));
+    await sendMessage(chatId, card, {
+      reply_markup: { inline_keyboard: rows },
+    });
+    return;
+}
+
+async function chooseVideo(env, chatId, items) {
+  const first = items[0];
+  if (items.length === 1 && first.videoId) return videoCard(env, chatId, first);
+  const ids = items.filter(x => x.videoId).map(x => x.videoId);
+  if (!ids.length) {
+    const resolved = await publicVideos(first).catch(() => []);
+    if (!resolved.length) return sendMessage(chatId, "از این صفحه ویدیوی عمومی قابل انتخاب پیدا نشد. لینک مستقیم ویدیو را بفرست.");
+    if (first.clip || first.live) {
+      if (first.clip) await sendMessage(chatId, "لینک کلیپ به ویدیوی اصلی باز شد. تحلیل مربوط به کل ویدیو است.");
+      return videoCard(env, chatId, { videoId: resolved[0], url: canonical(resolved[0]) });
+    }
+    ids.push(...resolved);
   }
-  return null;
+  const rows = ids.slice(0, 12).map((id,i) => [
+    { text: "مشاهده " + (i+1), url: canonical(id) },
+    { text: "انتخاب " + id, callback_data: "pick:" + id },
+  ]);
+  return sendMessage(chatId, "ویدیو را انتخاب کن (تا ۱۲ مورد از فهرست عمومی).", { reply_markup: { inline_keyboard: rows } });
 }
 
 async function getYouTubeMeta(videoId) {
@@ -759,142 +754,6 @@ function formatDuration(sec) {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
-// ─── Gemini LLM Caller با کیفیت بالا، سرعت فوق‌العاده و تایم‌اوت بهینه ───
-async function executeGeminiRequest(prompt, env = null) {
-  let lastError = "";
-  const attempts = [];
-
-  for (const model of GEMINI_MODELS) {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-
-    for (let i = 0; i < GEMINI_KEYS.length; i++) {
-      const apiKey = GEMINI_KEYS[i];
-      try {
-        const res = await fetch(`${endpoint}?key=${apiKey}`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          signal: AbortSignal.timeout(18000), // مهلت ۱۸ ثانیه برای استخراج و نگارش کامل تحلیل
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: {
-              temperature: 0.20, // دمای بسیار پایین برای تضمین واقع‌گرایی و قطع کامل توهم
-              topP: 0.95,
-              maxOutputTokens: 3500, // متن کامل بدون هیچ کم‌وکاستی
-            },
-            safetySettings: [
-              { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
-              { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
-              { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
-              { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" },
-            ],
-          }),
-        });
-
-        const data = await res.json();
-
-        if (res.status === 429 || res.status === 503) {
-          lastError = `${model}/کلید${i + 1}: ${res.status === 503 ? "ترافیک بالای سرور (503)" : "محدودیت نرخ (429)"}`;
-          attempts.push(lastError);
-          continue;
-        }
-
-        if (res.status === 404 || (data?.error?.message || "").includes("no longer available")) {
-          lastError = `${model}: عدم دسترسی (404)`;
-          attempts.push(lastError);
-          break; // برو سراغ مدل بعدی
-        }
-
-        if (!res.ok) {
-          lastError = `${model}/کلید${i + 1}: ${data?.error?.message || res.status}`;
-          attempts.push(lastError);
-          continue;
-        }
-
-        const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text).join("") || "";
-        if (text.trim()) {
-          if (env) {
-            await recordKeyUsage(env, i + 1, model);
-          }
-          return {
-            text: text.trim(),
-            model: MODEL_LABELS[model] || model,
-            keyIndex: i + 1,
-          };
-        }
-
-        lastError = `${model}/کلید${i + 1}: پاسخ خالی`;
-        attempts.push(lastError);
-      } catch (err) {
-        lastError = `${model}/کلید${i + 1}: ${err.message}`;
-        attempts.push(lastError);
-      }
-    }
-  }
-
-  throw new Error(lastError || "خطا در اتصال به سرویس هوش مصنوعی");
-}
-
-async function callGemini(prompt, env = null, videoUrl = null) {
-  // اگر ویدیو مجاز به ورودی ویدیویی مستقیم باشد، هوش مصنوعی فریم‌ها و صدای ویدیو را تحلیل می‌کند
-  if (videoUrl) {
-    const model = "gemini-3.5-flash-lite";
-    // فقط با کلید اول با مهلت معقول تست می‌شود؛ در صورت سنگینی یا تایم‌اوت، فوراً به موتور متنی سوئیچ می‌شود تا معطلی چندبرابره ایجاد نشود
-    const apiKey = GEMINI_KEYS[0];
-    try {
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: AbortSignal.timeout(15000), // مهلت حداکثر ۱۵ ثانیه برای تحلیل ویدیویی
-        body: JSON.stringify({
-          contents: [{
-            parts: [
-              { text: prompt },
-              { fileData: { mimeType: "video/mp4", fileUri: videoUrl } }
-            ]
-          }],
-          generationConfig: {
-            temperature: 0.20,
-            maxOutputTokens: 3500,
-          },
-          safetySettings: [
-            { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
-            { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
-            { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
-            { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" },
-          ],
-        }),
-      });
-
-      if (res.ok) {
-        const data = await res.json();
-        const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text).join("") || "";
-        if (text.trim()) {
-          if (env) await recordKeyUsage(env, 1, model);
-          return {
-            text: text.trim(),
-            model: MODEL_LABELS[model] || model,
-            keyIndex: 1,
-          };
-        }
-      }
-    } catch (err) {
-      // در صورت تایم‌اوت یا خطای پردازش مستقیم ویدیویی، بلافاصله به تحلیل متنی سریع سوئیچ می‌شود
-    }
-  }
-
-  // اجرای درخواست سریع و سبک
-  try {
-    return await executeGeminiRequest(prompt, env);
-  } catch (err) {
-    if (env) {
-      await addSystemLog(env, "ERROR", `شکست در تمامی کلیدها و مدل‌های جمنای: ${err.message}`, {
-        videoUrl,
-      });
-    }
-    throw err;
-  }
-}
 
 // تبدیل ثانیه‌ها و دقیقه‌ها به عدد ثانیه جهت ساخت لینک
 function parseTimestampSeconds(str) {
@@ -1271,178 +1130,22 @@ function splitTextChunks(text, maxLen = 3900) {
 }
 
 // ─── تحلیل ویدیو یوتیوب (سه حالت: خلاصه سریع، تحلیل جامع، شرح ویدیو) ──
-async function analyzeYouTube(videoId, ytUrl, mode = "full", env = null) {
-  // ۱. بررسی حافظه موقت (Cache) در KV - در صورت وجود، بدون مصرف توکن و فوری تحویل داده می‌شود
-  const cached = await getCachedAnalysis(env, videoId, mode);
-  if (cached && cached.result) {
-    let finalResult = cached.result;
-    if (hasLatexMath(finalResult)) {
-      finalResult = cleanLatexMathInHtml(finalResult);
-    }
-    return {
-      result: finalResult,
-      meta: cached.meta,
-      modelName: cached.modelName,
-      fromCache: true,
-    };
-  }
+async function analyzeYouTube(videoId, ytUrl, mode, env, deadline) {
+  const prefs = await settings(env);
+  if (!prefs.enabled) throw Error("تحلیل غیرفعال است");
+  const cacheMode = ["v3", prefs.primary, Number(prefs.fallback), mode].join("_");
+  const cached = await getCachedAnalysis(env, videoId, cacheMode);
+  if (cached?.result) return { ...cached, fromCache: true };
 
-  const meta = await getYouTubeMeta(videoId);
-
-  if (!meta || !meta.title) {
-    throw new Error(
-      "اطلاعات و عنوان این ویدیو از سرورهای یوتیوب قابل دریافت نیست (احتمالاً ویدیو خصوصی، حذف‌شده یا دسترسی به آن محدود است). " +
-      "جهت حفظ دقت و جلوگیری از خطای هوش مصنوعی، امکان تحلیل این ویدیو وجود ندارد."
-    );
-  }
-
-  const durationSec = meta.duration || 0;
-  const durationFormatted = durationSec > 0 ? formatDuration(durationSec) : "";
-  const durationMinutes = durationSec > 0 ? Math.round(durationSec / 60) : 0;
-
-  let prompt;
-  if (mode === "quick") {
-    prompt = `شما یک دستیار هوشمند و تیزبین محتوای یوتیوب هستید.
-مشخصات ویدیو:
-عنوان: "${meta.title}"
-سازنده / کانال: "${meta.author || "نامشخص"}"
-${durationSec > 0 ? `مدت زمان کل ویدیو: ${durationFormatted} (${durationMinutes} دقیقه)` : ""}
-${meta.description ? `توضیحات سازنده: "${meta.description.substring(0, 400)}"` : ""}
-آدرس: ${ytUrl}
-
-وظیفه شما: ارائه یک «خلاصه کوتاه، سریع، تمیز و بدون حاشیه» از این ویدیو به زبان فارسی.
-هدف: کاربر می‌خواهد سریعاً و در عرض چند ثانیه متوجه شود:
-۱. این محتوا اصلاً چیه؟
-۲. در این ویدیو توش چیا میگه و چه اتفاقاتی می‌افتد؟
-
-دستورالعمل‌ها و قوانین حیاتی (ضد توهم و واقع‌گرایی مطلق):
-۱. تحلیل باید ۱۰۰٪ بر اساس مشخصات واقعی، عنوان و توضیحات این اثر باشد.
-۲. اکیداً ممنوع: هرگز محتوای ویدیوهای خارجی، میم‌ها، کلیپ‌های سوررئال/دارک، هنر اینترنتی یا ویدیوهای عجیب با عروسک/ماسک (مانند آثار Shaye Saint John، Blank Room Soup، کریپی‌پاستاها، موزیک‌ویدیوها، انیمیشن‌ها) را به مسائل سیاسی، اقتصادی، پادکست‌های اجتماعی یا اخبار ایران نسبت ندهید!
-۳. اگر ویدیو یک اثر سوررئال، میم اینترنتی، کلیپ وحشت/دارک، انیمیشن عجیب، بی‌کلام یا هنر تجربی است، با صراحت دقیقاً همان ماهیت واقعی را بیان کنید و هرگز سناریوی خیالی نسازید.
-۴. به هیچ عنوان به کاربر توصیه، پند یا نصیحت نکنید (هیچ پیشنهادی برای تماشا یا عدم تماشا ندهید).
-۵. کوتاه، فشرده و تر و تمیز باشد (بدون مقدمه‌چینی و گزافه‌گویی).
-۶. از هیچ‌گونه علامت هدر مارک‌داون مانند ### یا ## یا خطوط --- استفاده نکنید.
-۷. هر بخش را با ایموجی متناسب و متن بولد آغاز کنید.
-۸. قانون نگارش فرمول‌ها و محاسبات ریاضی (سازگاری با تلگرام و جهت‌چینی راست به چپ):
-- اکیداً از درج کدهای خام LaTeX (مانند $ یا $$ یا دستورات \\frac و \\sqrt) خودداری کنید!
-- فرمول‌ها و معادلات مهم را در یک سطر جداگانه به صورت نقل‌قول با علامت > و درون بک‌تیک بنویسید (مانند: > \`E = mc²\` یا > \`x = (-b ± √(b² - 4ac)) / 2a\`) تا در تلگرام به صورت کارت کوت (Quote) کاملاً چپ‌چین (LTR) و شکیل نمایش داده شوند.
-- فرمول‌های درون‌متنی را حتماً درون بک‌تیک بنویسید (مانند \`a = v / t\`) تا با کلمات فارسی ترکیب نشده و پرانتزها برعکس نشوند.
-
-ساختار الزامی خروجی:
-📌 موضوع و ماهیت ویدیو:
-(یک جمله صریح و شفاف که این ویدیو دقیقاً چیه)
-
-📝 خلاصه محتوا و ماجرا:
-(چند خط شسته و رفته درباره اینکه در ویدیو توش چیا میگه و چه اتفاقاتی می‌افتد)
-
-💡 کلام آخر و پیام محوری:
-(یک جمله پایانی درباره لب کلام یا جایگاه اثر)`;
-  } else if (mode === "desc") {
-    let timelineRule = "";
-    if (durationSec > 0) {
-      timelineRule = `
-مدت زمان کامل این اثر: ${durationFormatted} (حدود ${durationMinutes} دقیقه) است.
-
-قانون بسیار حیاتی و الزامی توزیع زمانی (پوشش کامل از ابتدا تا انتها):
-۱. شما موظف هستید رویدادها و مباحث ویدیو را در سرتاسر کل طول اثر (از نقطه شروع [00:00] تا ثانیه‌های پایانی نزدیک به [${durationFormatted}]) به صورت کاملاً متوازن و پیوسته روایت کنید.
-۲. اکیداً نباید فقط به ۱۰ یا ۱۵ دقیقه ابتدایی اکتفا کنید یا ویدیو را در میانه کار رها کنید!
-۳. بخش‌های ویدیو را در طول کل زمان اثر پخش کنید: رخدادهای ابتدا، یک‌چهارم اول، نیمه ویدیو، سه‌چهارم ویدیو و دقایق پایانی اثر را به ترتیب بنویسید تا مخاطب رویدادهای تمام ${durationMinutes} دقیقه را به صورت کامل و مستند درک کند.`;
-    }
-
-    prompt = `شما یک دستیار هوشمند، دقیق و تیزبین هستید.
-مشخصات ویدیو:
-عنوان: "${meta.title}"
-سازنده / کانال: "${meta.author || "نامشخص"}"
-${meta.description ? `توضیحات سازنده: "${meta.description.substring(0, 400)}"` : ""}
-آدرس ویدیو: https://www.youtube.com/watch?v=${videoId}
-${timelineRule}
-
-وظیفه شما: ارائه «شرح و روایت دقیق رویدادهای ویدیو» به زبان فارسی بر اساس رخدادهای واقعی داخل ویدیو.
-
-سبک نگارش و قالب الزامی (دقیقاً مشابه این الگو باشد):
-- یک جمله کوتاه معرفی در ابتدا (شامل عنوان، کانال و حال‌وهوای کلی اثر).
-- خط بعد: "در ادامه خلاصه و شرح بخش‌های مهم این ویدیو آورده شده است:"
-- سپس هر بخش کلیدی در یک پاراگراف روان و داستانی با این فرمت:
-**عنوان توصیفی بخش:** شرح اتفاقات، کنش‌ها، دیالوگ‌ها و رویدادها همراه با درج تایم‌استمپ دقیق به صورت [MM:SS] در پایان هر رویداد، تغییر صحنه یا دیالوگ.
-(نکته مهم: به جای نوشتن کلمه کلی «عنوان بخش»، یک عنوان واقعی، جذاب و مرتبط با ماجرا بنویس؛ مانند «شروع و ماجرای عروسک‌ها:» یا «کشف عروسک سوخته:» یا «پایان‌بندی تاریک و تکرار شوم:»)
-
-قوانین حیاتی (ضد توهم و واقع‌گرایی مطلق):
-۱. تمام گزارش باید ۱۰۰٪ عینی، مستند و بر اساس رخدادها، دیالوگ‌ها و تصاویر واقعی ویدیو باشد (صفر درصد توهم یا سناریوی خیالی).
-۲. هرگز محتوای ویدیوهای خارجی، میم‌ها، کلیپ‌های سوررئال/هنری، آثار عروسکی یا کریپی‌پاستاها را به مسائل سیاسی، اقتصادی یا اخبار ایران نسبت ندهید!
-۳. به هیچ عنوان به کاربر توصیه یا پند اخلاقی ندهید.
-۴. تایم‌استمپ‌ها حتماً درون قلاب [MM:SS] نوشته شوند تا به صورت خودکار قابل کلیک باشند.
-۵. از علامت‌های هدر مارک‌داون مانند ### یا خطوط افقی --- استفاده نکنید.
-۶. قانون نگارش فرمول‌ها و محاسبات ریاضی (سازگاری با تلگرام و جهت‌چینی راست به چپ): هرگز از کدهای خام LaTeX استفاده نکنید. فرمول‌های مهم را در یک سطر جداگانه با علامت > و درون بک‌تیک بنویسید (مانند: > \`E = mc²\`) تا به صورت کارت چپ‌چین (LTR) نمایش داده شوند، و فرمول‌های درون‌متنی را داخل بک‌تیک بگذارید (مانند \`x²\`).`;
-  } else {
-    // mode === "full"
-    let timelineRule = "";
-    if (durationSec > 0) {
-      timelineRule = `
-مدت زمان کامل این اثر: ${durationFormatted} (${durationMinutes} دقیقه) است.
-دستورالعمل پوشش زمانی: در بخش «شرح کامل مباحث و اتفاقات ویدیو»، مباحث و رویدادها را در سرتاسر کل طول اثر (از شروع تا نقطه پایانی نزدیک به ${durationFormatted}) پوشش دهید و صرفاً به دقایق آغازین محدود نشوید.`;
-    }
-
-    prompt = `شما یک تحلیلگر دقیق، مسلط و واقع‌گرای محتوای یوتیوب هستید.
-مشخصات ویدیو:
-عنوان: "${meta.title}"
-سازنده / کانال: "${meta.author || "نامشخص"}"
-${meta.description ? `توضیحات سازنده: "${meta.description.substring(0, 400)}"` : ""}
-آدرس: ${ytUrl}
-${timelineRule}
-
-وظیفه شما: ارائه یک تحلیل کامل، جامع و شیوا از این ویدیو به زبان فارسی.
-
-دستورالعمل‌ها و قوانین حیاتی (ضد توهم و واقع‌گرایی مطلق):
-۱. فقط کامل، مستند و شیوا بگویید ویدیو چیه، توش چیا میگه و چه اتفاقاتی می‌افتد.
-۲. اکیداً ممنوع: هرگز محتوای ویدیوهای خارجی، میم‌ها، کلیپ‌های سوررئال/دارک، هنر اینترنتی یا ویدیوهای عجیب با عروسک/ماسک (مانند آثار Shaye Saint John، Blank Room Soup، کریپی‌پاستاها، موزیک‌ویدیوها، انیمیشن‌ها) را به مسائل سیاسی، اقتصادی، پادکست‌های اجتماعی یا اخبار ایران نسبت ندهید!
-۳. اگر ویدیو بی‌کلام، وحشت دیجیتال، طنز سیاه، کلیپ کوتاه یا هنر تجربی است، با صراحت دقیقاً همان ماهیت واقعی را بیان کنید و هرگز سناریوی خیالی نسازید.
-۴. به هیچ عنوان به کاربر توصیه، پند یا نصیحت نکنید (هیچ پیشنهادی برای تماشا یا عدم تماشا ندهید).
-۵. فرآیند استدلال گام‌به‌گام (Chain of Thought) خود را در ابتدای پاسخ منعکس کنید.
-۶. از هیچ‌گونه علامت هدر مارک‌داون مانند ### یا ## یا خطوط --- استفاده نکنید.
-۷. هر بخش را با ایموجی متناسب و متن بولد آغاز کنید.
-8. بالت‌پوینت‌ها را حتماً در یک سطر جدید با علامت ▫️ بنویسید.
-۹. زبان تحلیل شیوا، روان و واقع‌بینانه باشد.
-۱۰. قانون نگارش فرمول‌ها و محاسبات ریاضی (سازگاری با تلگرام و جهت‌چینی راست به چپ):
-- تلگرام از کدهای خام LaTeX (مانند $ یا $$ یا دستورات \\frac و \\sqrt) پشتیبانی نمی‌کند. اکیداً از درج کدهای خام LaTeX خودداری کنید!
-- تمام معادلات و فرمول‌های مهم یا چندبخشی را در یک سطر جداگانه به صورت نقل‌قول با علامت > و درون بک‌تیک بنویسید (مانند: > \`x = (-b ± √(b² - 4ac)) / 2a\` یا > \`E = mc²\`) تا در تلگرام در یک کادر کوت (Quote) شکیل و کاملاً چپ‌چین (LTR) قرار گیرند و هیچ پرانتز یا علامتی به خاطر متن فارسی برعکس نشود.
-- فرمول‌های درون‌متنی را حتماً درون بک‌تیک بنویسید (مانند \`a = v / t\` یا \`x²\`).
-
-ساختار الزامی خروجی:
-
-🧠 استدلال و تحلیل گام‌به‌گام (Chain of Thought):
-▫️ تشخیص ماهیت و ژانر: (قالب و سبک دقیق اثر؛ آموزشی، موزیک‌ویدیو، سوررئال/هنر تجربی، میم، گیمینگ، ولاگ و...)
-▫️ راستی‌آزمایی محتوا: (بررسی فکت‌های موثق بر اساس عنوان و شناسنامه اثر، پرهیز از فرضیات نامربوط)
-▫️ نگاه واقع‌بینانه: (بررسی محتوا بدون اغراق یا تعارف)
-
-🎯 موضوع و محور اصلی:
-(ویدیو کلاً چیه و چه موضوعی را دنبال می‌کند در ۱ یا ۲ جمله)
-
-📝 شرح کامل مباحث و اتفاقات ویدیو:
-(توش چیا میگه؟ تمام اتفاقات، دیالوگ‌ها یا نماهای اثر به ترتیب، کامل و روان)
-
-🔍 نکات و جزئیات مهم مطرح‌شده:
-(نکات بارز اثر متناسب با سبک آن با علامت ▫️)
-
-👥 مخاطبان و جایگاه اثر:
-(این اثر برای چه افرادی ساخته شده و چه جایگاهی دارد با علامت ▫️)`;
-  }
-
-  // برای ویدیوهای استاندارد یوتیوب (تا ۵۰ دقیقه) در حالت شرح، هوش مصنوعی مستقیماً فریم‌ها و صدای ویدیو را ثانیه‌به‌ثانیه شرح می‌دهد
-  // برای ویدیوهای فوق‌العاده طولانی (بالای ۵۰ دقیقه مانند فیلم‌ها و سریال‌های چندساعته) از موتور متنی استفاده می‌شود تا سقف توکن رد نشود
-  const isEligibleForVideo = !meta.duration || meta.duration <= 3000;
-  const videoDirectUrl = (mode === "desc" && isEligibleForVideo) ? `https://www.youtube.com/watch?v=${videoId}` : null;
-  const { text: rawText, model: modelName } = await callGemini(prompt, env, videoDirectUrl);
-
-  const formattedResult = formatTelegramHtml(rawText, videoId);
-
-  // ۲. ذخیره نتیجه کامل در KV Cache برای استفاده‌های بعدی (بدون مصرف مجدد توکن)
-  await setCachedAnalysis(env, videoId, mode, {
-    result: formattedResult,
-    meta,
-    modelName,
-  });
-
-  return { result: formattedResult, meta, modelName, fromCache: false };
+  const meta = await getYouTubeMeta(videoId) || { title: videoId };
+  const response = await analyzeVideo(GEMINI_KEYS, prefs, ytUrl, mode, deadline);
+  const data = {
+    result: formatTelegramHtml(response.text, videoId),
+    meta, modelName: response.model,
+  };
+  await recordKeyUsage(env, response);
+  if (response.model === models[prefs.primary]) await setCachedAnalysis(env, videoId, cacheMode, data);
+  return { ...data, fromCache: false };
 }
 
 // ─── Help Text ───────────────────────────────────────────────
@@ -1454,12 +1157,10 @@ function getHelpText(isAdmin) {
     `۱️⃣ <b>خلاصه کوتاه و سریع (Quick):</b>\n` +
     `در عرض چند ثانیه به شما می‌گوید این محتوا کلاً چیه، توش چیا میگه و لب کلامش چیه (ایده‌آل برای تصمیم‌گیری سریع جهت تماشا یا عدم تماشا).\n\n` +
     `۲️⃣ <b>تحلیل کامل و جامع (Full):</b>\n` +
-    `کالبدشکافی ساختاری و استخراج دقیق تمام مباحث ویدیو به همراه جعبه تفکر عمیق مدل (Chain of Thought) در کادر تاشونده تلگرام.\n\n` +
+    "مرور موضوعات مهم، شواهد و جمع‌بندی بر اساس صدا و تصویر ویدیو.\n\n" +
     `۳️⃣ <b>شرح صحنه‌به‌صحنه (Description):</b>\n` +
     `روایت داستانی و اتفاقات ویدیو در طول کل تایم‌لاین با تایم‌استمپ‌های دقیق کلیک‌پذیر [MM:SS] که با لمس هر کدام، مستقیماً به همان ثانیه ویدیو در یوتیوب منتقل می‌شوید.\n\n` +
-    `⏱ <b>راهنمای مدت زمان ویدیوها:</b>\n` +
-    `• <b>ویدیوهای تا ۵۰ دقیقه:</b> بررسی فریم‌به‌فریم، دیداری و صوتی با نهایت دقت ثانیه‌ای.\n` +
-    `• <b>ویدیوهای بالای ۵۰ دقیقه:</b> پردازش مبتنی بر فراداده و متن توضیحات.\n\n` +
+    "📥 برای دریافت زیرنویس خود یوتیوب، زبان و قالب SRT یا TXT را انتخاب کنید. دسترسی به زیرنویس به یوتیوب بستگی دارد.\n\n" +
     `🔹 <b>نمونه لینک‌های مجاز:</b>\n` +
     `• <code>https://youtube.com/watch?v=...</code>\n` +
     `• <code>https://youtu.be/...</code>\n` +
@@ -1539,7 +1240,7 @@ async function sendUserCard(chatId, targetId, env, editMsgId = null, fromPage = 
 
 // ─── Broadcast Job Engine (Batched & Throttled) ───────────────
 // اندازه هر دسته برای جلوگیری از خطای سقف ۵۰ زیردرخواست (Subrequests) در پلن رایگان کلودفلر
-const BCAST_BATCH_SIZE = 40;
+const BCAST_BATCH_SIZE = 25;
 
 // پردازشگر دسته‌ای پیام همگانی با زمان‌بندی و حفظ ۵۰٪ پهنای باند برای کاربران فعال
 async function processBroadcastJob(env, fromCron = false) {
@@ -1555,11 +1256,12 @@ async function processBroadcastJob(env, fromCron = false) {
     return;
   }
 
-  if (job.status !== "running") return;
+  if (job.status !== "running" || job.retryAt > Date.now()) return;
+  delete job.retryAt;
 
   const now = Date.now();
-  // جلوگیری از اجرای موازی/تکراری در صورتی که پردازشی کمتر از ۱۵ ثانیه پیش شروع شده باشد
-  if (job.processingSince && now - job.processingSince < 15000) {
+  // جلوگیری از اجرای موازی/تکراری در صورتی که پردازشی کمتر از ۴۵ ثانیه پیش شروع شده باشد
+  if (job.processingSince && now - job.processingSince < 45000) {
     return;
   }
 
@@ -1572,6 +1274,7 @@ async function processBroadcastJob(env, fromCron = false) {
   }
 
   for (const targetId of batch) {
+    if (Date.now() - now > 19000) break;
     let sent = false;
     let attempts = 0;
 
@@ -1588,7 +1291,12 @@ async function processBroadcastJob(env, fromCron = false) {
           sent = true;
         } else if (res && res.error_code === 429) {
           const retryAfter = (res.parameters?.retry_after || 2) * 1000 + 500;
-          await new Promise((r) => setTimeout(r, retryAfter));
+          if (attempts < 2 && Date.now() + retryAfter - now < 19000) {
+            await new Promise((r) => setTimeout(r, retryAfter));
+          } else {
+            job.retryAt = Date.now() + retryAfter;
+            break;
+          }
         } else if (
           res &&
           (res.error_code === 403 ||
@@ -1610,14 +1318,17 @@ async function processBroadcastJob(env, fromCron = false) {
       }
     }
 
+    if (job.retryAt) break;
+    if (!sent) job.otherFailCount++;
     job.currentIndex++;
 
-    // تخصیص ۵۰٪ ظرفیت تلگرام (۱۵ پیام در ثانیه = تاخیر ۶۷ میلی‌ثانیه بین پیام‌ها)
-    // ۵۰٪ دیگر (۱۵ پیام/ثانیه) به طور کامل برای تعاملات همزمان و آزاد کاربران عادی رزرو است
     await new Promise((r) => setTimeout(r, 67));
   }
-
+  if (Date.now() - now < 1100) await new Promise(resolve => setTimeout(resolve, 1100 - (Date.now() - now)));
+  const latest = await env.BOT_KV.get("broadcast_job");
+  if (!latest || JSON.parse(latest).startTime !== job.startTime) return;
   delete job.processingSince;
+
 
   if (job.currentIndex >= job.totalRecipients) {
     // اتمام ارسال پیام همگانی
@@ -1646,7 +1357,7 @@ async function processBroadcastJob(env, fromCron = false) {
       `• 🚫 ربات را مسدود کرده‌اند (بلاک): <b>${job.blockedCount}</b> نفر\n` +
       `• ❌ ناموفق / سایر خطاها: <b>${job.otherFailCount}</b> نفر\n` +
       `• ⏱ زمان کل ارسال: <b>${durationSec}</b> ثانیه\n\n` +
-      `🛡 <i>کنترل هوشمند ترافیک با نرخ ۱۵ پیام در ثانیه (۵۰٪ ظرفیت ارسال همگانی و ۵۰٪ رزرو پاسخ‌دهی به کاربران فعال) با موفقیت اجرا شد.</i>`;
+      `ارسال دسته‌ای پایان یافت.`;
 
     try {
       await editMessage(job.adminChatId, job.progressMsgId, finalReport, {
@@ -1675,7 +1386,7 @@ async function processBroadcastJob(env, fromCron = false) {
       `• 🚫 مسدود کرده (بلاک): <b>${job.blockedCount}</b> نفر\n` +
       `• ❌ سایر خطاها: <b>${job.otherFailCount}</b> نفر\n` +
       `• 📦 باقیمانده در صف: <b>${remaining}</b> نفر\n\n` +
-      `⚡️ <i>سرعت ارسال: ۱۵ پیام در ثانیه (۵۰٪ ظرفیت به پیام همگانی و ۵۰٪ برای فعالیت آنلاین کاربران رزرو است)</i>\n\n` +
+      `⚡️ <i>پیام‌ها به صورت دسته‌ای ارسال می‌شوند.</i>\n\n` +
       `⏱ <i>دسته بعدی خودکار ظرف ۱ دقیقه دیگر ارسال خواهد شد، یا می‌توانید همین حالا روی دکمه زیر برای ارسال فوری کلیک کنید:</i>`;
 
     const buttons = [
@@ -1691,17 +1402,95 @@ async function processBroadcastJob(env, fromCron = false) {
   }
 }
 
-// ─── Update Handler ──────────────────────────────────────────
+
+const subtitleRow = id => [{ text: "📥 دانلود زیرنویس یوتیوب", callback_data: "subs:" + id }];
+
+async function showAI(env, chat, msg, prefs) {
+  const buttons = Object.entries(models).map(([name, id]) => [{
+    text: (prefs.primary === name ? "✅ " : "") + id, callback_data: "ai:primary:" + name,
+  }]);
+  for (const [key, label] of Object.entries({
+    enabled: "تحلیل ویدیو", fallback: "مدل پشتیبان", subtitles: "دانلود زیرنویس",
+  })) buttons.push([{
+    text: label + (prefs[key] ? " · روشن 🟢" : " · خاموش 🔴"),
+    callback_data: "ai:" + key + (prefs[key] ? ":off" : ":on"),
+  }]);
+  buttons.push([{ text: "🎬 تست مستقیم ویدیو با مدل اصلی", callback_data: "admin_video_test" }],
+    [{ text: "📊 مصرف و آزمایش کلیدها", callback_data: "admin_quota" }],
+    [{ text: "بازگشت", callback_data: "admin_panel" }]);
+  return editMessage(chat, msg, "🎛 <b>مدل اصلی و امکانات</b>\n\n" +
+    "خلاصه با پردازش کم، تحلیل کامل با پردازش متوسط و شرح صحنه‌ها با پردازش زیاد انجام می‌شود. " +
+    "مدل پشتیبان هم ویدیو را دریافت می‌کند و ممکن است هزینه متفاوتی داشته باشد.",
+    { reply_markup: { inline_keyboard: buttons } });
+}
+
+function confirmAction(action) {
+  return { reply_markup: { inline_keyboard: [[
+    { text: "بله، حذف کن", callback_data: "confirm_" + action },
+    { text: "انصراف", callback_data: "admin_panel" },
+  ]] } };
+}
+
+async function cacheBatch(env, chat, msg, action, cursor) {
+  const list = await env.BOT_KV.list({ prefix: "cache_", limit: 15, cursor });
+  let changed = 0;
+  for (const {name} of list.keys) {
+    if (action === "clear") {
+      await env.BOT_KV.delete(name);
+      changed++;
+    } else {
+      const raw = await env.BOT_KV.get(name);
+      if (!raw) continue;
+      let item;
+      try { item = JSON.parse(raw); } catch { continue; }
+      if (item.result && hasLatexMath(item.result)) {
+        item.result = cleanLatexMathInHtml(item.result);
+        await env.BOT_KV.put(name, JSON.stringify(item), { expirationTtl: 2592000 });
+        changed++;
+      }
+    }
+  }
+  const rows = [[{ text: "بازگشت", callback_data: "admin_panel" }]];
+  if (list.cursor && !list.list_complete) {
+    const token = crypto.randomUUID();
+    await env.BOT_KV.put("cursor_" + token, list.cursor, { expirationTtl: 600 });
+    rows.unshift([{ text: "ادامه عملیات", callback_data: "cache:" + action + ":" + token }]);
+  }
+  return editMessage(chat, msg, (action === "clear" ? "حذف کش" : "تبدیل فرمول") +
+    " · بررسی " + list.keys.length + " مورد · تغییر " + changed + " مورد" +
+    (rows.length === 1 ? "\nپایان عملیات" : "\nبرای پردازش بخش بعدی ادامه را بزنید."),
+    { reply_markup: { inline_keyboard: rows } });
+}
+
 async function handleUpdate(update, env) {
   setupConfig(env);
-  // Callback queries (دکمه‌های شیشه‌ای)
+  const deadline = Date.now() + 23000;
   if (update.callback_query) {
     const cb = update.callback_query;
     const userId = cb.from.id;
+    if (!cb.message?.chat || !cb.from) return;
     const chatId = cb.message.chat.id;
     const msgId = cb.message.message_id;
     const data = cb.data;
-
+    if (typeof data !== "string") return;
+    if (userId === ADMIN_ID && chatId !== ADMIN_ID)
+      return answerCallback(cb.id, "از گفت‌وگوی خصوصی ربات استفاده کنید.", true);
+    if (await revoked(env, userId)) return answerCallback(cb.id, "دسترسی شما لغو شده است.", true);
+    if (["admin_panel", "main_menu", "admin_list", "admin_donate"].includes(data)) {
+      const state = await env.BOT_KV.get("state_" + userId);
+      if (state) await env.BOT_KV.delete("state_" + userId);
+    }
+    if (/^(subs|subfile):/.test(data)) {
+      if (!(await isAllowed(env, userId))) return answerCallback(cb.id, "اجازه دسترسی ندارید.", true);
+      if (!(await settings(env)).subtitles) return answerCallback(cb.id, "دریافت زیرنویس غیرفعال است.", true);
+      await answerCallback(cb.id, "در حال بررسی زیرنویس یوتیوب…");
+      try { await captions(data, chatId, sendMessage, sendDocument, env.SUPADATA_API_KEY); }
+      catch (err) {
+        const message = /^[\u0600-\u06ff]/.test(err.message) ? err.message : "دریافت زیرنویس از یوتیوب ممکن نشد.";
+        await sendMessage(chatId, escapeHtml(message), { reply_markup: { inline_keyboard: [subtitleRow(data.split(":")[1])] } });
+      }
+      return;
+    }
     // ثبت کاربر به عنوان فعال و رفع انسداد در صورت فعالیت مجدد
     await markUserBlocked(env, userId, false);
 
@@ -1710,7 +1499,12 @@ async function handleUpdate(update, env) {
       await answerCallback(cb.id);
       return;
     }
-
+    if (data.startsWith("pick:")) {
+      const videoId = data.slice(5);
+      if (!videoPattern.test(videoId) || !(await isAllowed(env, userId))) return answerCallback(cb.id, "دسترسی مجاز نیست.", true);
+      await answerCallback(cb.id);
+      return videoCard(env, chatId, { videoId, url: canonical(videoId) });
+    }
     // پردازش انتخاب حالت تحلیل ویدیو (خلاصه کوتاه، تحلیل کامل، یا شرح ویدیو)
     if (data.startsWith("act_quick_") || data.startsWith("act_full_") || data.startsWith("act_desc_")) {
       let mode = "full";
@@ -1722,7 +1516,9 @@ async function handleUpdate(update, env) {
         ""
       );
       const ytUrl = `https://www.youtube.com/watch?v=${videoId}`;
-
+      if (!videoPattern.test(videoId)) return answerCallback(cb.id, "شناسه نامعتبر است.", true);
+      const prefs = await settings(env);
+      if (!prefs.enabled) return answerCallback(cb.id, "تحلیل موقتاً غیرفعال است.", true);
       const allowed = await isAllowed(env, userId);
       if (!allowed) {
         await answerCallback(cb.id, "⛔️ شما به این ربات دسترسی ندارید.", true);
@@ -1763,11 +1559,11 @@ async function handleUpdate(update, env) {
       }
 
       try {
-        const { result, meta, modelName, fromCache } = await analyzeYouTube(videoId, ytUrl, mode, env);
+        const { result, meta, modelName, fromCache } = await analyzeYouTube(videoId, ytUrl, mode, env, deadline);
 
         const userName = [cb.from.first_name, cb.from.last_name].filter(Boolean).join(" ");
         const userUsername = cb.from.username || null;
-        await recordUsage(env, userId, userName, userUsername);
+        await recordUsage(env, userId, userName, userUsername, meta.title).catch(() => {});
         await addSystemLog(env, "SUCCESS", `پردازش موفق (${mode}${fromCache ? " - Cache" : ""}) برای کاربر ${userId}`, {
           userId,
           mode,
@@ -1791,9 +1587,7 @@ async function handleUpdate(update, env) {
           header += `<blockquote>🔗 <a href="${ytUrl}">${ytUrl}</a></blockquote>\n\n`;
         }
 
-        if (meta?.duration && meta.duration > 3000) {
-          header += `⚠️ <i>توجه: مدت زمان این ویدیو بیش از ۵۰ دقیقه است؛ تحلیل به صورت متنی انجام شده و ممکن است کیفیت جزئیات ثانیه‌ای کمتر باشد.</i>\n\n`;
-        }
+
 
         let footer = `\n\n🤖 <i>مدل هوش مصنوعی: <b>${escapeHtml(modelName || "Google Gemini")}</b></i>`;
         if (fromCache) {
@@ -1806,12 +1600,12 @@ async function handleUpdate(update, env) {
         if (mode === "quick") {
           switchRow = [
             { text: "🔍 تحلیل کامل و جامع", callback_data: `act_full_${videoId}` },
-            { text: "⏱ شرح ویدیو (تا ۵۰ دقیقه)", callback_data: `act_desc_${videoId}` },
+            { text: "⏱ شرح ویدیو", callback_data: `act_desc_${videoId}` },
           ];
         } else if (mode === "full") {
           switchRow = [
             { text: "⚡️ خلاصه سریع", callback_data: `act_quick_${videoId}` },
-            { text: "⏱ شرح ویدیو (تا ۵۰ دقیقه)", callback_data: `act_desc_${videoId}` },
+            { text: "⏱ شرح ویدیو", callback_data: `act_desc_${videoId}` },
           ];
         } else {
           switchRow = [
@@ -1825,7 +1619,7 @@ async function handleUpdate(update, env) {
           { text: "📖 راهنما", callback_data: "user_help" },
         ];
 
-        const rows = [switchRow, navRow];
+        const rows = [switchRow, ...(prefs.subtitles ? [subtitleRow(videoId)] : []), navRow];
         if (donateLink) {
           rows.push([{ text: "☕️ حمایت مالی / دونیت", url: donateLink }]);
         }
@@ -1833,80 +1627,22 @@ async function handleUpdate(update, env) {
         const finishButtons = { inline_keyboard: rows };
 
         const chunks = splitTextChunks(fullText, 3900);
-        let editSucceeded = false;
-
-        if (chunks.length === 1) {
-          try {
-            const editRes = await tgCall("editMessageText", {
-              chat_id: chatId,
-              message_id: targetMsgId,
-              text: chunks[0],
-              parse_mode: "HTML",
-              disable_web_page_preview: true,
-              reply_markup: finishButtons,
-            });
-            if (editRes && editRes.ok) {
-              editSucceeded = true;
-            }
-          } catch {}
-        } else {
-          // متن تحلیل طولانی است؛ ارسال چندبخشی پیوسته بدون قطع شدن حتی یک خط
-          try {
-            const editRes = await tgCall("editMessageText", {
-              chat_id: chatId,
-              message_id: targetMsgId,
-              text: chunks[0],
-              parse_mode: "HTML",
-              disable_web_page_preview: true,
-            });
-            if (editRes && editRes.ok) {
-              editSucceeded = true;
-              for (let c = 1; c < chunks.length; c++) {
-                const isLast = c === chunks.length - 1;
-                await sendMessage(chatId, chunks[c], {
-                  reply_markup: isLast ? finishButtons : undefined,
-                  disable_web_page_preview: true,
-                });
-              }
-            }
-          } catch {}
-        }
-
-        if (!editSucceeded) {
-          // فال‌بک ۱: ارسال به فرمت متن تمیز در صورت بروز هرگونه خطای پارس HTML
-          try {
-            const plainChunks = splitTextChunks(fullText.replace(/<[^>]+>/g, ""), 3900);
-            const plainRes = await tgCall("editMessageText", {
-              chat_id: chatId,
-              message_id: targetMsgId,
-              text: plainChunks[0],
-              disable_web_page_preview: true,
-              reply_markup: plainChunks.length === 1 ? finishButtons : undefined,
-            });
-            if (plainRes && plainRes.ok) {
-              editSucceeded = true;
-              for (let c = 1; c < plainChunks.length; c++) {
-                const isLast = c === plainChunks.length - 1;
-                await sendMessage(chatId, plainChunks[c], {
-                  reply_markup: isLast ? finishButtons : undefined,
-                  disable_web_page_preview: true,
-                });
-              }
-            }
-          } catch {}
-        }
-
-        if (!editSucceeded) {
-          // فال‌بک ۲: ارسال پیام مجزا تا کاربر هرگز در حالت بارگذاری معلق نماند
-          await sendMessage(chatId, fullText.substring(0, 4000), { reply_markup: finishButtons });
+        for (const [i, chunk] of chunks.entries()) {
+          const plain = chunk.replace(/<[^>]+>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+          const payload = { chat_id: chatId, text: chunk, parse_mode: "HTML",
+            disable_web_page_preview: true, reply_markup: i === chunks.length - 1 ? finishButtons : undefined };
+          const method = i ? "sendMessage" : "editMessageText";
+          if (!i) payload.message_id = targetMsgId;
+          let sent = await tgCall(method, payload);
+          if (!sent.ok) sent = await tgCall(method, { ...payload, parse_mode: undefined, text: plain });
+          if (!sent.ok) {
+            const file = await sendDocument(chatId, videoId + ".txt", fullText.replace(/<[^>]+>/g, ""), "متن کامل تحلیل");
+            if (!file.ok) throw Error("ارسال نتیجه به تلگرام ناموفق بود");
+            break;
+          }
         }
       } catch (err) {
-        const isGoogleAi =
-          !err.message?.includes("اطلاعات ویدیو یافت نشد") &&
-          !err.message?.includes("در دسترس نیست") &&
-          !err.message?.includes("مدت زمان ویدیو") &&
-          !err.message?.includes("یوتیوب نامعتبر");
-
+        const isGoogleAi = err.message.startsWith("Gemini:");
         await addSystemLog(
           env,
           "ERROR",
@@ -1921,18 +1657,9 @@ async function handleUpdate(update, env) {
             error: err.message,
           }
         );
-
-        let errText;
-        if (isGoogleAi) {
-          errText =
-            `🙏 <b>کاربر گرامی، با پوزش و عذرخواهی فراوان:</b>\n\n` +
-            `متأسفانه در حال حاضر سرویس هوش مصنوعی گوگل (Google Gemini API) با اختلال موقت مواجه شد و پردازش این ویدیو ناموفق بود.\n\n` +
-            `🔔 <b>این اختلال بلافاصله به مدیر فنی ربات گزارش داده شد</b> تا مشکل بررسی و برطرف گردد.\n` +
-            `✨ سهمیه شما محفوظ است و کسر نگردید.\n\n` +
-            `می‌توانید چند ثانیه دیگر با فشردن دکمه «تلاش مجدد» دوباره امتحان کنید:`;
-        } else {
-          errText = `❌ <b>خطا در پردازش ویدیو:</b>\n<code>${escapeHtml(err.message)}</code>\n\nلطفاً چند ثانیه دیگر دوباره امتحان کنید.`;
-        }
+        const errText = isGoogleAi
+          ? "پردازش مستقیم ویدیو کامل نشد. عمومی بودن ویدیو را بررسی کنید یا بعداً دوباره تلاش کنید."
+          : "ارسال تحلیل ناموفق بود. دوباره امتحان کنید.";
 
         const errMarkup = {
           reply_markup: {
@@ -2061,7 +1788,9 @@ async function handleUpdate(update, env) {
         await answerCallback(cb.id, "⛔ فقط ادمین اصلی اجازه تایید دارد.", true);
         return;
       }
-      const targetId = parseInt(data.replace("approve_", ""));
+      const targetId = parseUserId(data.slice(8));
+      if (!targetId) return answerCallback(cb.id, "شناسه نامعتبر");
+      if (await revoked(env, targetId)) await env.BOT_KV.delete("revoked_" + targetId);
       const users = await getAllowedUsers(env);
       if (!users.includes(targetId)) {
         users.push(targetId);
@@ -2157,187 +1886,95 @@ async function handleUpdate(update, env) {
       return;
     }
 
-    if (data === "admin_panel") {
+    if (data === "admin_video_test") {
       await answerCallback(cb.id);
-      const wlOn = await isWhitelistEnabled(env);
-      const regOpen = await isRegistrationOpen(env);
-      const donateLink = await getDonateLink(env);
-      const users = await getAllowedUsers(env);
-      const totalStarts = await getTotalStarts(env);
-      const todayStarts = await getTodayStarts(env);
-      const blockedUsers = await getBlockedUsers(env);
-
-      const panelText =
-        `⚙️ <b>پنل جامع مدیریت ربات یوتیوب</b>\n\n` +
-        `📊 <b>وضعیت کلی سیستم و کاربران:</b>\n` +
-        `• 🛡 تایید عضویت: <b>${wlOn ? "روشن ✅ (نیاز به تایید دستی)" : "خاموش ❌ (آزاد و تایید خودکار)"}</b>\n` +
-        `• 🚪 وضعیت عضوگیری: <b>${regOpen ? "باز 🟢 (پذیرش عضو جدید)" : "بسته 🔴 (مسدودسازی اعضای جدید)"}</b>\n` +
-        `• 👥 کل اعضای مجاز: <b>${users.length} نفر</b>\n` +
-        `• 🚫 مسدودکنندگان ربات (بلاک): <b>${blockedUsers.length} نفر</b>\n` +
-        `• 🚀 کل استارت‌ها: <b>${totalStarts}</b> بار (امروز: <b>${todayStarts}</b> بار)\n` +
-        `• ☕️ وضعیت دونیت: <b>${donateLink ? "فعال ✅" : "غیرفعال ❌"}</b>\n\n` +
-        `از کلیدهای زیر جهت تنظیمات و مانیتورینگ استفاده نمایید:`;
-
-      await editMessage(chatId, msgId, panelText, {
-        reply_markup: await adminKeyboard(env, donateLink),
-      });
-      return;
+      const prefs = await settings(env);
+      return editMessage(chatId, msgId,
+        "ویدیوی عمومی نمونه گوگل به مدل " + models[prefs.primary] +
+        " فرستاده می‌شود. این آزمایش از سهمیه واقعی استفاده می‌کند و کش و مدل پشتیبان را کنار می‌گذارد.",
+        { reply_markup: { inline_keyboard: [
+          [{ text: "مشاهده نمونه", url: canonical("9hE5-98ZeCg") }],
+          [{ text: "اجرای تست", callback_data: "admin_video_run:" + prefs.primary }, { text: "بازگشت", callback_data: "admin_ai" }],
+        ] } });
+    }
+    if (data.startsWith("admin_video_run:")) {
+      const prefs = await settings(env);
+      if (data.split(":")[1] !== prefs.primary) return answerCallback(cb.id, "مدل تغییر کرده. دوباره تست را باز کنید.", true);
+      await answerCallback(cb.id, "در حال آزمایش ویدیو…");
+      const start = Date.now();
+      let result;
+      try {
+        const output = await analyzeVideo(GEMINI_KEYS, { ...prefs, fallback: false }, canonical("9hE5-98ZeCg"), "quick", deadline);
+        await recordKeyUsage(env, output);
+        result = "پاسخ مدل " + output.model + " · کلید " + output.keyIndex +
+          " · " + (Date.now() - start) + " ms · توکن " + (output.usage?.totalTokenCount ?? "نامشخص") +
+          "\n\n" + escapeHtml(output.text.slice(0, 1500));
+      } catch (err) {
+        result = "تست ناموفق بود. " + (err.message.startsWith("Gemini:") ? escapeHtml(err.message) : "خطای اتصال");
+      }
+      return editMessage(chatId, msgId, result, { reply_markup: { inline_keyboard: [
+        [{ text: "بازگشت", callback_data: "admin_ai" }],
+      ] } });
+    }
+    if (data === "admin_ai" || data.startsWith("ai:")) {
+      const prefs = await settings(env);
+      if (data !== "admin_ai") {
+        const [,key,value] = data.split(":");
+        if (key === "primary" ? !Object.hasOwn(models, value) :
+          !["enabled","fallback","subtitles"].includes(key) || !["on","off"].includes(value))
+          return answerCallback(cb.id, "گزینه نامعتبر", true);
+        await env.BOT_KV.put("ai_" + key, value);
+        prefs[key] = key === "primary" ? value : value === "on";
+      }
+      await answerCallback(cb.id);
+      return showAI(env, chatId, msgId, prefs);
+    }
+    if (["admin_clear_cache","clear_logs","donate_delete"].includes(data) || /^rem_\d+$/.test(data)) {
+      await answerCallback(cb.id);
+      const label = { admin_clear_cache: "کش تحلیل‌ها", clear_logs: "لاگ‌ها", donate_delete: "لینک حمایت" }[data]
+        || "دسترسی کاربر " + data.slice(4);
+      return editMessage(chatId, msgId, label + " حذف شود؟", confirmAction(data));
     }
 
-    // سوئیچ تایید عضویت (روشن / خاموش)
-    if (data === "admin_toggle_whitelist") {
-      const current = await isWhitelistEnabled(env);
-      const next = !current;
-      await setWhitelistEnabled(env, next);
-      await answerCallback(
-        cb.id,
-        next
-          ? "🛡 تایید عضویت روشن شد (کاربران جدید نیاز به تایید دستی دارند)."
-          : "🛡 تایید عضویت خاموش شد (کاربران جدید خودکار عضو می‌شوند).",
-        true
-      );
-      const donateLink = await getDonateLink(env);
-      const regOpen = await isRegistrationOpen(env);
-      const users = await getAllowedUsers(env);
-      const totalStarts = await getTotalStarts(env);
-      const todayStarts = await getTodayStarts(env);
-      const blockedUsers = await getBlockedUsers(env);
-
-      const panelText =
-        `⚙️ <b>پنل جامع مدیریت ربات یوتیوب</b>\n\n` +
-        `وضعیت تایید عضویت به <b>${next ? "روشن ✅ (نیاز به تایید دستی)" : "خاموش ❌ (آزاد و تایید خودکار)"}</b> تغییر یافت.\n\n` +
-        `• 🛡 تایید عضویت: <b>${next ? "روشن ✅" : "خاموش ❌"}</b>\n` +
-        `• 🚪 وضعیت عضوگیری: <b>${regOpen ? "باز 🟢" : "بسته 🔴"}</b>\n` +
-        `• 👥 کل اعضای مجاز: <b>${users.length} نفر</b>\n` +
-        `• 🚫 مسدودکنندگان ربات (بلاک): <b>${blockedUsers.length} نفر</b>\n` +
-        `• 🚀 کل استارت‌ها: <b>${totalStarts}</b> بار (امروز: <b>${todayStarts}</b> بار)`;
-
-      await editMessage(chatId, msgId, panelText, {
-        reply_markup: await adminKeyboard(env, donateLink),
-      });
-      return;
+    if (["admin_panel","admin_toggle_whitelist","admin_toggle_reg"].includes(data)) {
+      const flags = { wlOn: await isWhitelistEnabled(env), regOpen: await isRegistrationOpen(env) };
+      if (data === "admin_toggle_whitelist") {
+        flags.wlOn = !flags.wlOn;
+        await setWhitelistEnabled(env, flags.wlOn);
+      }
+      if (data === "admin_toggle_reg") {
+        flags.regOpen = !flags.regOpen;
+        await setRegistrationOpen(env, flags.regOpen);
+      }
+      await answerCallback(cb.id);
+      return adminPanel(env, chatId, msgId, flags);
     }
 
-    // سوئیچ باز/بسته بودن عضوگیری
-    if (data === "admin_toggle_reg") {
-      const current = await isRegistrationOpen(env);
-      const next = !current;
-      await setRegistrationOpen(env, next);
-      await answerCallback(
-        cb.id,
-        next
-          ? "🚪 عضوگیری باز شد (پذیرش عضو جدید فعال شد)."
-          : "🚪 عضوگیری بسته شد (پذیرش عضو جدید متوقف شد).",
-        true
-      );
-      const donateLink = await getDonateLink(env);
-      const wlOn = await isWhitelistEnabled(env);
-      const users = await getAllowedUsers(env);
-      const totalStarts = await getTotalStarts(env);
-      const todayStarts = await getTodayStarts(env);
-      const blockedUsers = await getBlockedUsers(env);
-
-      const panelText =
-        `⚙️ <b>پنل جامع مدیریت ربات یوتیوب</b>\n\n` +
-        `وضعیت پذیرش عضو جدید به <b>${next ? "باز 🟢" : "بسته 🔴"}</b> تغییر یافت.\n\n` +
-        `• 🛡 تایید عضویت: <b>${wlOn ? "روشن ✅" : "خاموش ❌"}</b>\n` +
-        `• 🚪 وضعیت عضوگیری: <b>${next ? "باز 🟢" : "بسته 🔴"}</b>\n` +
-        `• 👥 کل اعضای مجاز: <b>${users.length} نفر</b>\n` +
-        `• 🚫 مسدودکنندگان ربات (بلاک): <b>${blockedUsers.length} نفر</b>\n` +
-        `• 🚀 کل استارت‌ها: <b>${totalStarts}</b> بار (امروز: <b>${todayStarts}</b> بار)`;
-
-      await editMessage(chatId, msgId, panelText, {
-        reply_markup: await adminKeyboard(env, donateLink),
-      });
-      return;
-    }
-
-    // به‌روزرسانی مشخصات بیو و منوی ربات تلگرام
     if (data === "admin_sync_bot_profile") {
       await answerCallback(cb.id, "در حال به‌روزرسانی بیوگرافی و منوی تلگرام...");
-      await syncBotProfile();
+      const synced = await syncBotProfile();
       const donateLink = await getDonateLink(env);
       await editMessage(
         chatId,
         msgId,
-        `✅ <b>بیوگرافی، توضیحات خوش‌آمدگویی و منوی دستورات ربات در تلگرام با موفقیت به‌روزرسانی شدند!</b>`,
+        synced ? "✅ مشخصات و دستورات ربات به‌روز شدند." : "تلگرام همه تغییرات را نپذیرفت.",
         { reply_markup: await adminKeyboard(env, donateLink) }
       );
       return;
     }
 
-    // تبدیل و تمیزسازی فرمول‌های ریاضی و کدهای لاتکس پیام‌های کش‌شده از قبل
-    if (data === "admin_clean_cache") {
-      await answerCallback(cb.id, "در حال بررسی و تبدیل فرمول‌های کش‌شده...");
-      let cursor = null;
-      let cleanedCount = 0;
-      let totalChecked = 0;
-      do {
-        const listRes = await env.BOT_KV.list({ prefix: "cache_", cursor, limit: 100 });
-        if (listRes && listRes.keys) {
-          for (const k of listRes.keys) {
-            totalChecked++;
-            const raw = await env.BOT_KV.get(k.name);
-            if (raw) {
-              try {
-                const item = JSON.parse(raw);
-                if (item && item.result && hasLatexMath(item.result)) {
-                  item.result = cleanLatexMathInHtml(item.result);
-                  await env.BOT_KV.put(k.name, JSON.stringify(item), { expirationTtl: 2592000 });
-                  cleanedCount++;
-                }
-              } catch {}
-            }
-          }
-        }
-        cursor = listRes?.cursor || null;
-      } while (cursor);
-
-      const donateLink = await getDonateLink(env);
-      await editMessage(
-        chatId,
-        msgId,
-        `✅ <b>پاکسازی فرمول‌های ریاضی در پیام‌های کش‌شده پایان یافت!</b>\n\n` +
-        `🔍 تعداد کل تحلیل‌های ذخیره‌شده بررسی‌شده: <b>${totalChecked}</b>\n` +
-        `✨ تعداد تحلیل‌های حاوی لاتکس که به یونیکد تبدیل شدند: <b>${cleanedCount}</b>\n\n` +
-        `از این پس تمامی پیام‌های قدیمی و جدید به صورت کاملاً تمیز و با نمادهای خوانای تلگرام ارسال خواهند شد.`,
-        { reply_markup: await adminKeyboard(env, donateLink) }
-      );
-      return;
+    if (data === "admin_clean_cache" || data === "confirm_admin_clear_cache" || /^cache:(clear|clean):/.test(data)) {
+      const [,kind,token] = data.split(":");
+      const cursor = token ? await env.BOT_KV.get("cursor_" + token) : undefined;
+      if (token && !cursor) return answerCallback(cb.id, "مهلت ادامه تمام شده است.", true);
+      await answerCallback(cb.id);
+      return cacheBatch(env, chatId, msgId, kind || (data === "admin_clean_cache" ? "clean" : "clear"), cursor);
     }
-
-    // حذف کامل حافظه کش تحلیل‌ها
-    if (data === "admin_clear_cache") {
-      await answerCallback(cb.id, "در حال حذف حافظه کش...");
-      let cursor = null;
-      let deletedCount = 0;
-      do {
-        const listRes = await env.BOT_KV.list({ prefix: "cache_", cursor, limit: 100 });
-        if (listRes && listRes.keys) {
-          for (const k of listRes.keys) {
-            await env.BOT_KV.delete(k.name);
-            deletedCount++;
-          }
-        }
-        cursor = listRes?.cursor || null;
-      } while (cursor);
-
-      const donateLink = await getDonateLink(env);
-      await editMessage(
-        chatId,
-        msgId,
-        `🗑 <b>حافظه موقت (کش) به طور کامل پاک شد!</b>\n\n` +
-        `تعداد <b>${deletedCount}</b> تحلیل ذخیره‌شده حذف گردید. درخواست‌های بعدی کاربران به صورت تازه با هوش مصنوعی و فرمت جدید پردازش خواهند شد.`,
-        { reply_markup: await adminKeyboard(env, donateLink) }
-      );
-      return;
-    }
-
-    // لیست اعضای ربات با قابلیت صفحه‌بندی هوشمند (۲۰ کاربر در هر صفحه)
+    // لیست اعضای ربات با قابلیت صفحه‌بندی هوشمند (۱۰ کاربر در هر صفحه)
     if (data === "admin_list" || data.startsWith("admin_list_page_")) {
       await answerCallback(cb.id);
       const users = await getAllowedUsers(env);
-      const PAGE_SIZE = 20;
+      const PAGE_SIZE = 10;
       const totalPages = Math.max(1, Math.ceil(users.length / PAGE_SIZE));
       let page = 1;
       if (data.startsWith("admin_list_page_")) {
@@ -2351,7 +1988,7 @@ async function handleUpdate(update, env) {
       const items = [];
       for (let i = 0; i < pageUsers.length; i++) {
         const id = pageUsers[i];
-        const stats = await getOrFetchUserInfo(env, id);
+        const stats = await getUserStats(env, id);
         const globalIndex = startIndex + i + 1;
         const tag = id === ADMIN_ID ? " 👑 <i>(شما)</i>" : "";
         const usernameStr = stats.username ? ` (@${escapeHtml(stats.username)})` : " <i>[بدون یوزرنیم]</i>";
@@ -2473,7 +2110,7 @@ async function handleUpdate(update, env) {
       return;
     }
 
-    if (data === "donate_delete") {
+    if (data === "confirm_donate_delete") {
       await setDonateLink(env, "");
       await answerCallback(cb.id, "✅ لینک دونیت حذف شد.", true);
       const donateLink = await getDonateLink(env);
@@ -2526,10 +2163,10 @@ async function handleUpdate(update, env) {
       return;
     }
 
-    if (data.startsWith("rem_")) {
-      const targetId = parseInt(data.replace("rem_", ""));
-      const users = await getAllowedUsers(env);
-      await setAllowedUsers(env, users.filter((id) => id !== targetId));
+    if (data.startsWith("confirm_rem_")) {
+      const targetId = parseUserId(data.slice(12));
+      if (!targetId || targetId === ADMIN_ID) return answerCallback(cb.id, "امکان حذف وجود ندارد.", true);
+      await removeMember(env, targetId);
       await answerCallback(cb.id, `✅ دسترسی کاربر ${targetId} قطع شد.`, true);
       await sendUserCard(chatId, targetId, env, msgId, 1);
       return;
@@ -2559,8 +2196,17 @@ async function handleUpdate(update, env) {
       let activeUsersCount = 0;
       let idleUsersCount = 0;
 
+      const snapshots = new Map();
+      for (let i = 0; i < users.length; i += 100) {
+        const keys = users.slice(i, i+100).map(id => "stats_" + id);
+        const page = await env.BOT_KV.get(keys);
+        for (const [key, raw] of page) {
+          if (!raw) continue;
+          try { snapshots.set(key, JSON.parse(raw)); } catch { /* skip corrupt records */ }
+        }
+      }
       for (const uid of users) {
-        const s = await getUserStats(env, uid);
+        const s = snapshots.get("stats_" + uid) || { name: "بدون سابقه", totalCount: 0 };
         const count = s.totalCount || 0;
         totalAnalysesAll += count;
         if (count > 0) {
@@ -2613,7 +2259,7 @@ async function handleUpdate(update, env) {
       let historyText = "<i>هنوز تحلیلی ثبت نشده است.</i>";
       if (stats.history && stats.history.length > 0) {
         historyText = stats.history
-          .map((h, i) => `${i + 1}. <b>${new Date(h.time).toLocaleDateString("fa-IR")} ساعت ${new Date(h.time).toLocaleTimeString("fa-IR")}</b> - ۱ درخواست موفق`)
+          .map((h, i) => `${i + 1}. <b>${new Date(h.time).toLocaleDateString("fa-IR")} ساعت ${new Date(h.time).toLocaleTimeString("fa-IR")}</b> · ${escapeHtml(h.title || "۱ درخواست موفق")}`)
           .join("\n");
       }
 
@@ -2684,7 +2330,7 @@ async function handleUpdate(update, env) {
     }
 
     // پاکسازی لاگ‌ها
-    if (data === "clear_logs") {
+    if (data === "confirm_clear_logs") {
       await env.BOT_KV.delete("system_logs");
       await answerCallback(cb.id, "✅ تمامی لاگ‌ها پاک شدند.", true);
       const donateLink = await getDonateLink(env);
@@ -2716,7 +2362,7 @@ async function handleUpdate(update, env) {
     if (data === "test_keys") {
       await answerCallback(cb.id, "در حال پینگ و تست کلیدها...");
       const quotaText = await getQuotaReport(env);
-      const testResult = await testKeysHealth();
+      const testResult = await checkKeys(GEMINI_KEYS, models[(await settings(env)).primary]);
       const combined = `${quotaText}\n\n🩺 <b>نتیجه پینگ و آزمایش زنده کلیدها:</b>\n${testResult}`;
 
       await editMessage(chatId, msgId, combined, {
@@ -2746,7 +2392,7 @@ async function handleUpdate(update, env) {
         `📢 <b>ارسال پیام همگانی به تمام کاربران</b>\n\n` +
         `👥 تعداد دریافت‌کنندگان فعلی: <b>${recipientCount} کاربر</b>\n\n` +
         `لطفاً متنی که می‌خواهید برای همه ارسال شود را در پیام بعدی بنویسید یا فوروارد کنید.\n` +
-        `<i>(فرمت‌بندی مانند بولد، لینک و ایموجی پشتیبانی می‌شود)</i>\n\n` +
+        `<i>(پیام به صورت متن ساده ارسال می‌شود)</i>\n\n` +
         `جهت انصراف، کلمه <b>لغو</b> یا دستور <code>/admin</code> را بفرستید.`,
         {
           reply_markup: {
@@ -2804,7 +2450,7 @@ async function handleUpdate(update, env) {
         msgId,
         `⏳ <b>در حال آغاز ارسال دسته‌ای پیام همگانی...</b>\n\n` +
         `👥 تعداد کل دریافت‌کنندگان: <b>${totalRecipients} نفر</b>\n` +
-        `⚡️ <i>تنظیم نرخ ارسال: ۱۵ پیام در ثانیه (۵۰٪ ظرفیت پیام همگانی، ۵۰٪ رزرو کاربران آنلاین)</i>`
+        `⚡️ <i>ارسال دسته‌ای با فاصله حداقل ۶۷ میلی‌ثانیه بین پیام‌ها</i>`
       );
 
       const job = {
@@ -2825,6 +2471,8 @@ async function handleUpdate(update, env) {
       await env.BOT_KV.delete(`broadcast_${userId}`);
       await env.BOT_KV.delete(`state_${userId}`);
 
+      // Avoid writing broadcast_job twice within KV's per-key write window.
+      await new Promise(resolve => setTimeout(resolve, 1100));
       await processBroadcastJob(env, false);
       return;
     }
@@ -2879,31 +2527,43 @@ async function handleUpdate(update, env) {
   if (!update.message) return;
 
   const msg = update.message;
+  if (!msg.from || !msg.chat) return;
   const userId = msg.from.id;
   const chatId = msg.chat.id;
   const userName = [msg.from.first_name, msg.from.last_name].filter(Boolean).join(" ");
   const userUsername = msg.from.username || null;
-  const text = (msg.text || "").trim();
-  if (!text) return;
+  const text = (msg.text || msg.caption || "").trim();
+  const embedded = (msg.entities || msg.caption_entities || []).filter(e => e.type === "text_link").map(e => e.url);
+  if (!text && !embedded.length) return;
 
   const isAdmin = userId === ADMIN_ID;
-
+  if (isAdmin && chatId !== ADMIN_ID) return;
+  if (await revoked(env, userId)) return sendMessage(chatId, "دسترسی شما توسط مدیر لغو شده است.");
   // ثبت کاربر به عنوان فعال و رفع انسداد در صورت فعالیت مجدد
   await markUserBlocked(env, userId, false);
 
   // ثبت یا به‌روزرسانی نام و مشخصات کاربر در حافظه برای دسترسی همیشگی ادمین
-  await ensureUserProfile(env, userId, userName, userUsername);
+  if (text !== "/start") await ensureUserProfile(env, userId, userName, userUsername);
 
   // دستور مستقیم استعلام و مدیریت مشخصات هر کاربر: /u_شناسه یا /user_شناسه
   const uCmdMatch = text.match(/^\/(?:user|u)_([0-9]+)$/i);
   if (isAdmin && uCmdMatch) {
+    if (await env.BOT_KV.get("state_" + userId)) await env.BOT_KV.delete("state_" + userId);
     const targetId = parseInt(uCmdMatch[1]);
     await sendUserCard(chatId, targetId, env, null, 1);
     return;
   }
 
   // بررسی وضعیت‌های در حال انتظار کاربر (ماشین وضعیت پشتیبانی و پاسخ)
-  const currentState = await env.BOT_KV.get(`state_${userId}`);
+  let currentState = await env.BOT_KV.get("state_" + userId);
+  if (currentState && (text.startsWith("/") || ["لغو","انصراف"].includes(text))) {
+    await env.BOT_KV.delete("state_" + userId);
+    currentState = null;
+    if (["لغو","انصراف","/cancel"].includes(text))
+      return sendMessage(chatId, "عملیات لغو شد.", {
+        reply_markup: isAdmin ? await adminKeyboard(env, await getDonateLink(env)) : mainUserKeyboard(false),
+      });
+  }
 
   // ۱. حالت انتظار برای دریافت پیام پشتیبانی از سمت کاربر
   if (currentState === "waiting_support") {
@@ -2957,14 +2617,14 @@ async function handleUpdate(update, env) {
     }
 
     try {
-      await sendMessage(
+      const reply = await sendMessage(
         targetId,
         `📩 <b>پاسخ پشتیبانی ربات:</b>\n\n` +
         `${escapeHtml(text)}\n\n` +
         `<i>(در صورت نیاز به ارتباط مجدد، می‌توانید از دکمه «پشتیبانی و ارتباط با ادمین» استفاده کنید)</i>`,
         { reply_markup: mainUserKeyboard(false, donateLink) }
       );
-
+      if (!reply.ok) throw Error("Telegram delivery failed");
       await sendMessage(
         chatId,
         `✅ <b>پاسخ شما با موفقیت به <a href="tg://user?id=${targetId}">کاربر ${targetId}</a> ارسال شد!</b>`,
@@ -3010,7 +2670,7 @@ async function handleUpdate(update, env) {
         users.push(userId);
         await setAllowedUsers(env, users);
       }
-      await recordUsage(env, userId, userName, userUsername);
+
       allowed = true;
 
       // اطلاع‌رسانی عضویت جدید به ادمین همراه با لینک پی‌وی مستقیم کلیک‌پذیر
@@ -3072,15 +2732,8 @@ async function handleUpdate(update, env) {
     const welcomeText =
       `سلام <b>${escapeHtml(userName || "دوست عزیز")}</b>! 👋\n` +
       `به <b>ربات تحلیلگر هوشمند ویدیوهای یوتیوب</b> خوش آمدید. 🎬⚡️\n\n` +
-      `با این ربات می‌توانید بدون نیاز به دانلود یا تماشای کامل ویدیوهای طولانی، در چند ثانیه به محتوا، اتفاقات و پیام محوری آن‌ها مسلط شوید.\n\n` +
-      `📌 <b>چگونه کار می‌کند؟</b>\n` +
-      `۱️⃣ کافیست لینک هر ویدیوی یوتیوب (عادی یا Shorts) را همینجا بفرستید.\n` +
-      `۲️⃣ یکی از ۳ حالت زیر را انتخاب نمایید:\n` +
-      `   ⚡️ <b>خلاصه سریع:</b> دریافت چکیده و پیام محوری در ۳۰ ثانیه\n` +
-      `   🔍 <b>تحلیل کامل:</b> بررسی مو به مو با جعبه استدلال عمیق\n` +
-      `   ⏱ <b>شرح صحنه‌به‌صحنه:</b> روایت کامل داستان با تایم‌استمپ دقیق کلیک‌پذیر\n` +
-      `۳️⃣ تحلیل کامل را به زبان فارسی تحویل بگیرید! 🚀\n\n` +
-      `💡 <i>نکته: ویدیوهای تا ۵۰ دقیقه به صورت ثانیه‌به‌ثانیه و فریم‌به‌فریم بررسی می‌شوند.</i>`;
+      "لینک ویدیوی عمومی یوتیوب را بفرست و خلاصه، تحلیل کامل یا شرح صحنه‌ها را انتخاب کن.\n\n" +
+      "برای دریافت زیرنویس موجود در یوتیوب، دکمه دانلود را بزن و زبان و قالب فایل را انتخاب کن.";
 
     await sendMessage(chatId, welcomeText, {
       reply_markup: mainUserKeyboard(isAdmin, donateLink),
@@ -3116,33 +2769,8 @@ async function handleUpdate(update, env) {
 
   // دستور /admin
   if (text === "/admin") {
-    if (!isAdmin) {
-      await sendMessage(chatId, "⛔ این بخش فقط برای ادمین ربات در دسترس است.");
-      return;
-    }
-    const donateLink = await getDonateLink(env);
-    const wlOn = await isWhitelistEnabled(env);
-    const regOpen = await isRegistrationOpen(env);
-    const users = await getAllowedUsers(env);
-    const totalStarts = await getTotalStarts(env);
-    const todayStarts = await getTodayStarts(env);
-    const blockedUsers = await getBlockedUsers(env);
-
-    const panelText =
-      `⚙️ <b>پنل جامع مدیریت ربات یوتیوب</b>\n\n` +
-      `📊 <b>وضعیت کلی سیستم و کاربران:</b>\n` +
-      `• 🛡 تایید عضویت: <b>${wlOn ? "روشن ✅ (نیاز به تایید دستی)" : "خاموش ❌ (آزاد و تایید خودکار)"}</b>\n` +
-      `• 🚪 وضعیت عضوگیری: <b>${regOpen ? "باز 🟢 (پذیرش عضو جدید)" : "بسته 🔴 (مسدودسازی اعضای جدید)"}</b>\n` +
-      `• 👥 کل اعضای مجاز: <b>${users.length} نفر</b>\n` +
-      `• 🚫 مسدودکنندگان ربات (بلاک): <b>${blockedUsers.length} نفر</b>\n` +
-      `• 🚀 کل استارت‌ها: <b>${totalStarts}</b> بار (امروز: <b>${todayStarts}</b> بار)\n` +
-      `• ☕️ وضعیت دونیت: <b>${donateLink ? "فعال ✅" : "غیرفعال ❌"}</b>\n\n` +
-      `از کلیدهای زیر جهت تنظیمات و مانیتورینگ استفاده نمایید:`;
-
-    await sendMessage(chatId, panelText, {
-      reply_markup: await adminKeyboard(env, donateLink),
-    });
-    return;
+    if (!isAdmin) return sendMessage(chatId, "این بخش فقط برای ادمین است.");
+    return adminPanel(env, chatId);
   }
 
   // دستور /logs (اختصاصی ادمین)
@@ -3281,87 +2909,17 @@ async function handleUpdate(update, env) {
     return;
   }
 
-  // دستور /cleancache (پاکسازی و تبدیل فرمول‌های ریاضی پیام‌های ذخیره‌شده از قبل در کش)
-  if (text === "/cleancache") {
-    if (!isAdmin) {
-      await sendMessage(chatId, "⛔ این بخش فقط برای ادمین ربات در دسترس است.");
-      return;
-    }
-    const waitMsg = await sendMessage(chatId, "⏳ در حال بررسی و تبدیل کدهای لاتکس در تمامی تحلیل‌های کش‌شده...");
-    let cursor = null;
-    let cleanedCount = 0;
-    let totalChecked = 0;
-    do {
-      const listRes = await env.BOT_KV.list({ prefix: "cache_", cursor, limit: 100 });
-      if (listRes && listRes.keys) {
-        for (const k of listRes.keys) {
-          totalChecked++;
-          const raw = await env.BOT_KV.get(k.name);
-          if (raw) {
-            try {
-              const item = JSON.parse(raw);
-              if (item && item.result && hasLatexMath(item.result)) {
-                item.result = cleanLatexMathInHtml(item.result);
-                await env.BOT_KV.put(k.name, JSON.stringify(item), { expirationTtl: 2592000 });
-                cleanedCount++;
-              }
-            } catch {}
-          }
-        }
-      }
-      cursor = listRes?.cursor || null;
-    } while (cursor);
-
-    const donateLink = await getDonateLink(env);
-    if (waitMsg && waitMsg.result) {
-      await editMessage(
-        chatId,
-        waitMsg.result.message_id,
-        `✅ <b>پاکسازی فرمول‌های پیام‌های کش‌شده پایان یافت!</b>\n\n` +
-        `🔍 کل پیام‌های کش‌شده بررسی‌شده: <b>${totalChecked}</b>\n` +
-        `✨ پیام‌های تبدیل‌شده از لاتکس خام به یونیکد: <b>${cleanedCount}</b>\n\n` +
-        `از این پس تمامی پیام‌های قدیمی و جدید به صورت کاملاً تمیز نمایش داده می‌شوند.`,
-        { reply_markup: await adminKeyboard(env, donateLink) }
-      );
-    }
-    return;
-  }
-
-  // دستور /clearcache (حذف کامل حافظه موقت کش)
-  if (text === "/clearcache") {
-    if (!isAdmin) {
-      await sendMessage(chatId, "⛔ این بخش فقط برای ادمین ربات در دسترس است.");
-      return;
-    }
-    const waitMsg = await sendMessage(chatId, "⏳ در حال پاکسازی کل حافظه کش...");
-    let cursor = null;
-    let deletedCount = 0;
-    do {
-      const listRes = await env.BOT_KV.list({ prefix: "cache_", cursor, limit: 100 });
-      if (listRes && listRes.keys) {
-        for (const k of listRes.keys) {
-          await env.BOT_KV.delete(k.name);
-          deletedCount++;
-        }
-      }
-      cursor = listRes?.cursor || null;
-    } while (cursor);
-
-    const donateLink = await getDonateLink(env);
-    if (waitMsg && waitMsg.result) {
-      await editMessage(
-        chatId,
-        waitMsg.result.message_id,
-        `🗑 <b>حافظه کش با موفقیت پاک شد!</b>\n\nتعداد <b>${deletedCount}</b> تحلیل قدیمی حذف شدند.`,
-        { reply_markup: await adminKeyboard(env, donateLink) }
-      );
-    }
+  if (text === "/clearcache" || text === "/cleancache") {
+    if (!isAdmin) return sendMessage(chatId, "این دستور ویژه ادمین است.");
+    if (text === "/clearcache") return sendMessage(chatId, "کش تحلیل‌ها حذف شود؟", confirmAction("admin_clear_cache"));
+    const msg = await sendMessage(chatId, "در حال بررسی فرمول‌ها…");
+    if (msg.ok) await cacheBatch(env, chatId, msg.result.message_id, "clean");
     return;
   }
 
   // ماشین وضعیت‌های ادمین
   if (isAdmin) {
-    const state = await env.BOT_KV.get(`state_${userId}`);
+    const state = currentState;
     const donateLink = await getDonateLink(env);
 
     if (state === "waiting_add") {
@@ -3372,14 +2930,14 @@ async function handleUpdate(update, env) {
         return;
       }
 
-      const newId = parseInt(text);
+      const newId = parseUserId(text);
       if (isNaN(newId) || newId <= 0) {
         await sendMessage(chatId, "❌ آیدی نامعتبر بود. لطفاً فقط عدد آیدی عددی تلگرام را بفرستید.", {
           reply_markup: await adminKeyboard(env, donateLink),
         });
         return;
       }
-
+      if (await revoked(env, newId)) await env.BOT_KV.delete("revoked_" + newId);
       const users = await getAllowedUsers(env);
       if (users.includes(newId)) {
         await sendMessage(chatId, `ℹ️ کاربر <code>${newId}</code> از قبل در لیست کاربران مجاز قرار دارد.`, {
@@ -3413,7 +2971,7 @@ async function handleUpdate(update, env) {
         return;
       }
 
-      const targetId = parseInt(text.replace(/[^0-9]/g, ""));
+      const targetId = parseUserId(text);
       if (isNaN(targetId) || targetId <= 0) {
         await sendMessage(chatId, "❌ شناسه نامعتبر بود. لطفاً فقط عدد آیدی عددی تلگرام را بفرستید.", {
           reply_markup: {
@@ -3435,7 +2993,7 @@ async function handleUpdate(update, env) {
         return;
       }
 
-      const targetId = parseInt(text.replace(/[^0-9]/g, ""));
+      const targetId = parseUserId(text);
       if (isNaN(targetId) || targetId <= 0) {
         await sendMessage(chatId, "❌ شناسه نامعتبر بود. لطفاً فقط عدد آیدی عددی تلگرام را بفرستید.", {
           reply_markup: {
@@ -3453,10 +3011,9 @@ async function handleUpdate(update, env) {
         return;
       }
 
-      await setAllowedUsers(env, users.filter((id) => id !== targetId));
-      await sendMessage(chatId, `✅ دسترسی کاربر <code>${targetId}</code> با موفقیت قطع و از سیستم حذف شد.`);
-      await sendUserCard(chatId, targetId, env, null, 1);
-      return;
+      if (targetId === ADMIN_ID) return sendMessage(chatId, "امکان حذف ادمین وجود ندارد.");
+      return sendMessage(chatId, "دسترسی کاربر " + targetId + " قطع شود؟", confirmAction("rem_" + targetId));
+
     }
 
     if (state === "waiting_donate") {
@@ -3467,7 +3024,9 @@ async function handleUpdate(update, env) {
         return;
       }
 
-      if (!text.startsWith("http://") && !text.startsWith("https://")) {
+      let link;
+      try { link = new URL(text); } catch {}
+      if (!link || !["https:", "http:"].includes(link.protocol) || link.username || link.password || text.length > 1024) {
         await sendMessage(
           chatId,
           "❌ آدرس نامعتبر است! لینک حمایت مالی حتماً باید با <code>https://</code> یا <code>http://</code> آغاز شود.\nعملیات ثبت لغو شد.",
@@ -3495,13 +3054,14 @@ async function handleUpdate(update, env) {
         return;
       }
 
-      await env.BOT_KV.put(`broadcast_${userId}`, text, { expirationTtl: 600 });
+      if (text.length > 3800) return sendMessage(chatId, "پیام همگانی باید حداکثر ۳۸۰۰ نویسه باشد.");
+      await env.BOT_KV.put(`broadcast_${userId}`, escapeHtml(text), { expirationTtl: 600 });
       const users = await getAllowedUsers(env);
       const recipientCount = users.filter((id) => id !== ADMIN_ID).length;
 
       const previewText = `📢 <b>پیش‌نمایش پیام همگانی:</b>\n\n` +
         `────────────\n` +
-        `${text}\n` +
+        `${escapeHtml(text)}\n` +
         `────────────\n\n` +
         `👥 این پیام برای <b>${recipientCount} کاربر</b> ارسال خواهد شد.\n\n` +
         `آیا برای ارسال به تمام کاربران مطمئن هستید؟`;
@@ -3521,56 +3081,8 @@ async function handleUpdate(update, env) {
   }
 
   // پردازش لینک یوتیوب
-  const ytInfo = extractYouTubeUrl(text);
-  if (ytInfo) {
-    await sendTyping(chatId);
-    const meta = await getYouTubeMeta(ytInfo.videoId);
-
-    if (!meta || !meta.title) {
-      const donateLink = await getDonateLink(env);
-      await sendMessage(
-        chatId,
-        `⚠️ <b>امکان دریافت مشخصات این ویدیو وجود ندارد!</b>\n\n` +
-        `🔗 <code>${escapeHtml(ytInfo.url)}</code>\n\n` +
-        `دسترسی به این ویدیو از سمت یوتیوب محدود است (احتمالاً ویدیو خصوصی، حذف‌شده، نامعتبر یا دارای محدودیت غیرقابل دسترس است).\n` +
-        `جهت حفظ دقت و جلوگیری از هرگونه تحلیل اشتباه یا توهم هوش مصنوعی، امکان پردازش این ویدیو وجود ندارد.`,
-        { reply_markup: mainUserKeyboard(isAdmin, donateLink) }
-      );
-      return;
-    }
-
-    let card = `🎬 <b>ویدیو یوتیوب دریافت شد!</b>\n\n` +
-      `<blockquote expandable>📌 <b>${escapeHtml(meta.title)}</b>\n`;
-    if (meta.author) card += `👤 <i>${escapeHtml(meta.author)}</i>\n`;
-    if (meta.duration > 0) card += `⏳ مدت زمان: <b>${formatDuration(meta.duration)}</b>\n`;
-    card += `🔗 <a href="${ytInfo.url}">مشاهده مستقیم در یوتیوب</a></blockquote>\n\n`;
-
-    if (meta.duration && meta.duration > 3000) {
-      card += `⚠️ <b>توجه در مورد مدت زمان ویدیو:</b>\n` +
-        `<i>این ویدیو بیش از ۵۰ دقیقه است (${formatDuration(meta.duration)}). ویدیوها تا سقف ۵۰ دقیقه با نهایت دقت به صورت فریم‌به‌فریم و ثانیه‌به‌ثانیه تحلیل می‌شوند. برای ویدیوهای بالای ۵۰ دقیقه، پردازش متنی بوده و کیفیت جزئیات ثانیه‌ای کاهش می‌یابد.</i>\n\n`;
-    } else {
-      card += `💡 <i>نکته: تحلیل دقیق و ثانیه‌به‌ثانیه تا سقف ۵۰ دقیقه انجام می‌شود (برای ویدیوهای طولانی‌تر کیفیت کاهش می‌یابد).</i>\n\n`;
-    }
-
-    card += `نوع پاسخ مورد نظر خود را انتخاب کنید:`;
-
-    await sendMessage(chatId, card, {
-      reply_markup: {
-        inline_keyboard: [
-          [
-            { text: "⚡️ خلاصه کوتاه و سریع (موضوع چیه؟)", callback_data: `act_quick_${ytInfo.videoId}` },
-          ],
-          [
-            { text: "🔍 تحلیل کامل و جامع (توش چیا میگه؟)", callback_data: `act_full_${ytInfo.videoId}` },
-          ],
-          [
-            { text: "⏱ شرح ویدیو (روایت صحنه‌به‌صحنه تا ۵۰ دقیقه)", callback_data: `act_desc_${ytInfo.videoId}` },
-          ],
-        ],
-      },
-    });
-    return;
-  }
+  const items = links([text, ...embedded].join("\n"));
+  if (items.length) return chooseVideo(env, chatId, items);
 
   // اگر متن فرستاده شده لینک یوتیوب نبود
   const donateLink = await getDonateLink(env);
@@ -3589,10 +3101,16 @@ export default {
     if (request.method !== "POST") {
       return new Response("YouTube Analyzer Bot ✅ Active & Running", { status: 200 });
     }
-    try {
-      const update = await request.json();
-      ctx.waitUntil(handleUpdate(update, env));
-    } catch {}
+    if (!env.WEBHOOK_SECRET || !TELEGRAM_TOKEN || !Number.isSafeInteger(ADMIN_ID) || ADMIN_ID <= 0)
+      return new Response("Missing configuration", { status: 503 });
+    if (request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.WEBHOOK_SECRET)
+      return new Response("Forbidden", { status: 403 });
+    const update = await request.json().catch(() => null);
+    if (!update) return new Response("Invalid JSON", { status: 400 });
+    ctx.waitUntil(handleUpdate(update, env).catch(async () => {
+      const chat = update.callback_query?.message?.chat?.id || update.message?.chat?.id;
+      if (chat) await sendMessage(chat, "عملیات کامل نشد. لطفاً کمی بعد دوباره امتحان کنید.");
+    }));
     return new Response("OK", { status: 200 });
   },
   async scheduled(event, env, ctx) {

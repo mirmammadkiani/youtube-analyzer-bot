@@ -3,7 +3,9 @@
   "version": "1.1.0",
   "description": "Telegram Bot on Cloudflare Workers for analyzing YouTube videos using Gemini AI",
   "main": "worker.js",
+  "type": "module",
   "scripts": {
+    "test": "node --test",
     "deploy": "wrangler deploy"
   },
   "devDependencies": {
