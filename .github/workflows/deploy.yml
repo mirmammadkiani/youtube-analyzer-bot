@@ -23,7 +23,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Run bot tests
         run: npm test
@@ -31,6 +31,7 @@ jobs:
       - name: Deploy to Cloudflare Workers
         uses: cloudflare/wrangler-action@v3
         with:
+          wranglerVersion: '4.146.0'
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 
@@ -51,8 +52,9 @@ jobs:
           const url = "https://youtube-analyzer-bot." + sub + ".workers.dev";
           for (let attempt = 0; attempt < 6; attempt++) {
             const response = await fetch(url, {method: "POST", body: "{}", redirect: "error"});
-            if (response.status === 403 && await response.text() === "Forbidden") {
-              console.log("Production webhook rejects unauthenticated requests.");
+            const ready = await fetch(url + "/ready", {redirect: "error"});
+            if (response.status === 403 && await response.text() === "Forbidden" && ready.ok && await ready.text() === "OK") {
+              console.log("Studio storage is ready and the webhook rejects unauthenticated requests.");
               process.exit(0);
             }
             await new Promise(resolve => setTimeout(resolve, 3000));

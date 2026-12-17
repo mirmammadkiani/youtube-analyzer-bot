@@ -8,3 +8,11 @@ id = "166d890ca7ae4ccd826192259595e026"
 
 [triggers]
 crons = ["* * * * *"]
+
+[[durable_objects.bindings]]
+name = "STUDIO"
+class_name = "Studio"
+
+[[migrations]]
+tag = "studio-v1"
+new_sqlite_classes = ["Studio"]

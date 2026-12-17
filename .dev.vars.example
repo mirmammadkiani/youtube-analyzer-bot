@@ -5,3 +5,6 @@ WEBHOOK_SECRET=
 TELEGRAM_TOKEN=your_telegram_bot_token_here
 ADMIN_ID=123456789
 GEMINI_KEYS=["your_gemini_api_key_1","your_gemini_api_key_2"]
+
+# Optional higher caption provider quota
+TRANSCRIPT_KEY=

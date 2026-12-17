@@ -1,0 +1,366 @@
+import { b, esc, count, link } from "./telegram.js";
+import { getKeys, labels } from "./ai.js";
+const back = [b("⌂  مدیریت", "adm"), b("خانه", "home")];
+const flags = {
+  registration: "عضوگیری",
+  approval: "تأیید دستی",
+  analysis: "تحلیل و پرسش",
+  subtitles: "دانلود زیرنویس",
+  translation: "ترجمه با هوش مصنوعی",
+  fallback: "مدل پشتیبان",
+};
+const num = (s) => {
+  const v = s.replace(/[۰-۹٠-٩]/g, (c) => String(c.charCodeAt(0) & 15));
+  return /^\d+$/.test(v) && Number.isSafeInteger(+v) ? +v : 0;
+};
+const who = (u) =>
+  (u.name || "کاربر").slice(0, 32) + (u.handle ? " · @" + u.handle : "");
+const statuses = {
+  active: "فعال",
+  blocked: "مسدود",
+  pending: "منتظر تأیید",
+  new: "مهمان",
+};
+export async function manage(c, data, input = "") {
+  const { user: u, db, env, tg, page } = c;
+  if (u.id !== Number(env.ADMIN_ID)) return;
+  const p = db.prefs(),
+    [action, x, y] = data.split(":");
+  const q = db.q,
+    one = db.one;
+  const total = (sql, ...args) =>
+    count(one("SELECT count(*) n FROM " + sql, ...args).n);
+  const show = (text, rows = []) => page(text, [...rows, back]);
+  const people = (filter = "active", n = 0) => {
+    const offset = Math.max(0, Number(n) || 0);
+    const users = q(
+      "SELECT * FROM users WHERE status=? ORDER BY seen DESC LIMIT 9 OFFSET ?",
+      filter,
+      offset,
+    );
+    const nav = [];
+    if (offset) nav.push(b("قبلی", "admPeople:" + filter + ":" + (offset - 8)));
+    if (users.length > 8)
+      nav.push(b("بعدی", "admPeople:" + filter + ":" + (offset + 8)));
+    return show(
+      "<b>اعضا  /  " +
+        statuses[filter] +
+        "</b>  ·  " +
+        total("users WHERE status=?", filter) +
+        " نفر",
+      [
+        [
+          b("فعال", "admPeople:active"),
+          b("در انتظار", "admPeople:pending"),
+          b("مسدود", "admPeople:blocked"),
+        ],
+        [b("جست‌وجو یا افزودن با شناسه", "admInput:find", "primary")],
+        ...users
+          .slice(0, 8)
+          .map((m) => [b(who(m) + "  ·  " + m.id, "admUser:" + m.id)]),
+        nav,
+      ],
+    );
+  };
+  const card = (id) => {
+    const m = db.user(id) || { id, name: "کاربر جدید", status: "new" };
+    const rows = [];
+    if (id !== u.id) {
+      rows.push(
+        m.status === "active"
+          ? [b("قطع دسترسی", "admBlock:" + id, "danger")]
+          : [
+              b("فعال کردن", "admGrant:" + id, "success"),
+              ...(m.status === "pending"
+                ? [b("رد درخواست", "admBlock:" + id, "danger")]
+                : []),
+            ],
+      );
+      rows.push([b("ارسال پیام", "admInput:reply:" + id)]);
+    }
+    rows.push([b("فهرست اعضا", "admPeople:active")]);
+    return show(
+      "<b>" +
+        esc(who(m)) +
+        "</b>\n<code>" +
+        id +
+        "</code>  ·  " +
+        statuses[m.status] +
+        "\n\nدرخواست‌های امروز  " +
+        count(db.day(id)) +
+        "\nشروع ربات  " +
+        count(m.starts || 0) +
+        "\nتحلیل‌های نسخه قبل  " +
+        count(m.prior || 0),
+      rows,
+    );
+  };
+  if (data === "adm") {
+    db.state(u.id);
+    return page(
+      "⚙️  <b>مدیریت استودیو</b>\n\n" +
+        "<blockquote>" +
+        total("users WHERE status='active'") +
+        " عضو فعال   ·   " +
+        total("users WHERE status='pending'") +
+        " در انتظار\n" +
+        total("jobs WHERE status='running'") +
+        " در حال اجرا   ·   " +
+        total("jobs WHERE status='queued'") +
+        " در صف</blockquote>\n\n" +
+        labels[p.model] +
+        "   ·   سقف روزانه " +
+        count(p.daily) +
+        " درخواست هوش مصنوعی",
+      [
+        [
+          b("اعضا و دسترسی", "admPeople:active", "primary"),
+          b("درخواست‌ها", "admPeople:pending"),
+        ],
+        [b("تنظیمات", "admSettings"), b("مدل و کلیدها", "admAI")],
+        [b("صف پردازش", "admJobs"), b("گزارش عملکرد", "admStats")],
+        [b("پیام همگانی", "admNews"), b("حمایت مالی", "admDonate")],
+        [b("به‌روزرسانی منوی تلگرام", "admSync")],
+        [b("بازگشت به خانه", "home")],
+      ],
+    );
+  }
+  if (action === "admPeople") return people(x, y);
+  if (action === "admUser" && num(x)) return card(num(x));
+  if (
+    ["admGrant", "admBan", "admBlock"].includes(action) &&
+    num(x) &&
+    num(x) !== u.id
+  ) {
+    const id = num(x);
+    if (action === "admBlock")
+      return show(
+        "دسترسی <code>" + id + "</code> قطع و درخواست‌های در صف او لغو شود؟",
+        [
+          [
+            b("قطع دسترسی", "admBan:" + id, "danger"),
+            b("انصراف", "admUser:" + id),
+          ],
+        ],
+      );
+    const grant = action === "admGrant";
+    db.grant(id, grant ? "active" : "blocked");
+    if (grant)
+      await tg
+        .page(id, "دسترسی شما فعال شد. لینک ویدیو را بفرستید.", [
+          [b("شروع", "home", "primary")],
+        ])
+        .catch(() => {});
+    return card(id);
+  }
+  if (action === "admInput") {
+    db.state(u.id, "admText:" + x + ":" + (y || ""));
+    return show(
+      {
+        find: "شناسه عددی تلگرام را بفرست.",
+        reply: "متن پاسخ را بفرست.",
+        donate: "نشانی با https را بفرست.",
+        notice: "متن پیام را بفرست. قبل از ارسال، پیش‌نمایش را می‌بینی.",
+        daily: "سقف روزانه هر کاربر را بین ۱ تا ۲۰۰ وارد کن.",
+      }[x],
+    );
+  }
+  if (action === "admText" && input) {
+    db.state(u.id);
+    if (x === "find" && num(input)) return card(num(input));
+    if (x === "reply" && num(y) && input.length <= 3000) {
+      await tg.page(num(y), "✉️  <b>پیام پشتیبانی</b>\n\n" + esc(input), [
+        [b("پاسخ", "support")],
+      ]);
+      return show("پیام به کاربر تحویل داده شد.");
+    }
+    if (x === "daily" && num(input) > 0 && num(input) <= 200) {
+      db.set("prefs", { ...p, daily: num(input) });
+      return manage(c, "admSettings");
+    }
+    if (x === "donate") {
+      let url;
+      try {
+        url = new URL(input);
+      } catch {}
+      if (
+        url?.protocol === "https:" &&
+        !url.username &&
+        !url.password &&
+        input.length < 600
+      ) {
+        db.set("prefs", { ...p, donation: url.href });
+        return manage(c, "admDonate");
+      }
+    }
+    if (x === "notice" && input.length <= 3000) {
+      const draft = one(
+        "INSERT INTO notices(body,status,created) VALUES(?,'draft',?) RETURNING id",
+        input,
+        Date.now(),
+      );
+      return show(
+        "<b>پیش‌نمایش پیام</b>\n\n" +
+          esc(input) +
+          "\n\nارسال به " +
+          total("users WHERE status='active' AND id!=?", u.id) +
+          " عضو؟",
+        [
+          [
+            b("تأیید ارسال", "admSend:" + draft.id, "success"),
+            b("لغو", "admStop:" + draft.id),
+          ],
+        ],
+      );
+    }
+    return show("مقدار قابل استفاده نیست. دوباره از پنل شروع کن.");
+  }
+  if (
+    action === "admSet" &&
+    Object.hasOwn(flags, x) &&
+    ["0", "1"].includes(y)
+  ) {
+    db.set("prefs", { ...p, [x]: y === "1" });
+    return manage(c, "admSettings");
+  }
+  if (data === "admSettings")
+    return show(
+      "<b>تنظیمات دسترسی و مصرف</b>\nسقف برای تحلیل، پرسش و ترجمه است. دانلود مستقیم جداست.",
+      [
+        ...Object.entries(flags).map(([key, title]) => [
+          b(
+            title + (p[key] ? "  ·  روشن" : "  ·  خاموش"),
+            "admSet:" + key + ":" + (p[key] ? 0 : 1),
+            p[key] ? "success" : undefined,
+          ),
+        ]),
+        [b("سقف روزانه  ·  " + count(p.daily), "admInput:daily")],
+      ],
+    );
+  if (action === "admModel" && Object.hasOwn(labels, x)) {
+    db.set("prefs", { ...p, model: x });
+    return manage(c, "admAI");
+  }
+  if (data === "admAI")
+    return show(
+      "<b>مدل اصلی</b>\n" +
+        count(getKeys(env).length) +
+        " کلید تنظیم شده\nکلیدها و رمز وبهوک فقط در Cloudflare نگهداری می‌شوند.\n\nتست اتصال از سهمیه واقعی استفاده می‌کند.",
+      [
+        ...Object.entries(labels).map(([key, title]) => [
+          b(
+            (p.model === key ? "✓  " : "") + title,
+            "admModel:" + key,
+            p.model === key ? "primary" : undefined,
+          ),
+        ]),
+        [
+          b("تست اتصال مدل اصلی", "admProbe"),
+          link("سهمیه گوگل", "https://aistudio.google.com/rate-limit"),
+        ],
+      ],
+    );
+  if (data === "admProbe") {
+    const existing = db.active(u.id);
+    if (existing.length >= 3 || existing.some((x) => x.mode === "probe"))
+      return show("یک تست یا چند درخواست دیگر در صف است. کمی بعد امتحان کن.");
+    const id = db.enqueue(
+      u,
+      { video: "", title: "تست مدل", mode: "probe", lang: "fa", format: "txt" },
+      true,
+    ).id;
+    await c.wake();
+    return show("تست شماره " + count(id) + " در صف قرار گرفت.");
+  }
+  if (data === "admDonate" || data === "admClear") {
+    if (data === "admClear") db.set("prefs", { ...p, donation: "" });
+    const url = db.prefs().donation;
+    return show("حمایت مالی\n" + (url ? esc(url) : "لینکی ثبت نشده."), [
+      [
+        b("ثبت لینک", "admInput:donate"),
+        ...(url ? [b("حذف لینک", "admClear", "danger")] : []),
+      ],
+    ]);
+  }
+  if (data === "admSync") {
+    await c.sync();
+    return show("منوی فارسی و انگلیسی به‌روز شد.");
+  }
+  if (action === "admStop")
+    q(
+      "UPDATE notices SET status='cancelled' WHERE id=? AND status IN ('draft','active')",
+      num(x),
+    );
+  if (action === "admSend") {
+    q(
+      "UPDATE notices SET status='active' WHERE id=? AND status='draft' AND created>? AND NOT EXISTS(SELECT 1 FROM notices WHERE status='active')",
+      num(x),
+      Date.now() - 600000,
+    );
+    await c.wake();
+  }
+  if (["admNews", "admSend", "admStop"].includes(action)) {
+    const n = one(
+      "SELECT * FROM notices WHERE status!='draft' ORDER BY status='active' DESC,id DESC LIMIT 1",
+    );
+    return show(
+      "<b>پیام همگانی</b>\n" +
+        (n
+          ? "تحویل " + count(n.ok) + "   ·   ناموفق " + count(n.failed)
+          : "هنوز پیامی ارسال نشده."),
+      [
+        n?.status === "active"
+          ? [b("توقف", "admStop:" + n.id, "danger"), b("وضعیت", "admNews")]
+          : [b("نوشتن پیام", "admInput:notice", "primary")],
+      ],
+    );
+  }
+  if (action === "admKill")
+    q(
+      "UPDATE jobs SET status='cancelled',finished=? WHERE id=? AND status IN ('queued','running')",
+      Date.now(),
+      num(x),
+    );
+  if (["admJobs", "admKill"].includes(action)) {
+    const list = q(
+      "SELECT id,mode,status FROM jobs WHERE status IN ('queued','running') ORDER BY id LIMIT 12",
+    );
+    return show(
+      "<b>صف پردازش</b>\n" +
+        (list.length ? "برای لغو، درخواست را انتخاب کن." : "صف خالی است."),
+      [
+        ...list.map((j) => [
+          b(
+            "لغو  ·  " + j.id + "  ·  " + j.mode + "  ·  " + j.status,
+            "admKill:" + j.id,
+            "danger",
+          ),
+        ]),
+        [b("تازه‌سازی", "admJobs")],
+      ],
+    );
+  }
+  if (data === "admStats") {
+    const since = Date.now() - 86400000;
+    const rows = q(
+      "SELECT mode,count(*) n,sum(tokens) tokens FROM jobs WHERE status='done' AND finished>? GROUP BY mode",
+      since,
+    );
+    const errors = q(
+      "SELECT result,count(*) n FROM jobs WHERE status='failed' AND finished>? GROUP BY result LIMIT 8",
+      since,
+    );
+    return show(
+      "<b>۲۴ ساعت اخیر</b>\n\n" +
+        (rows.map((r) => esc(r.mode) + "   ·   " + count(r.n)).join("\n") ||
+          "هنوز خروجی ثبت نشده.") +
+        "\n\nتوکن تحلیل‌های ثبت‌شده  " +
+        count(rows.reduce((s, r) => s + r.tokens, 0)) +
+        "\n\n<b>خطاها</b>\n" +
+        (errors.map((r) => esc(r.result) + "  ×  " + count(r.n)).join("\n") ||
+          "بدون خطا"),
+      [[b("تازه‌سازی", "admStats")]],
+    );
+  }
+  return manage(c, "adm");
+}

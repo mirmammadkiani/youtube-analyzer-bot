@@ -1,0 +1,548 @@
+import { b, esc, link, local, count } from "./telegram.js";
+import { valid, parseLinks, metadata, collection, watch } from "./youtube.js";
+import { manage } from "./admin.js";
+import { tasks } from "./ai.js";
+
+export function failure(code, lang) {
+  const t = local(lang);
+  return (
+    {
+      BUSY: t(
+        "صف پر است. بعد از پایان یکی از درخواست‌ها دوباره امتحان کن.",
+        "Queue full. Try again after a request finishes.",
+      ),
+      LIMIT: t(
+        "سهمیه امروز تمام شد. فردا دوباره امتحان کن.",
+        "Daily limit reached. Try again tomorrow.",
+      ),
+      DUPLICATE: t(
+        "همین درخواست در صف است. وضعیتش را در درخواست‌ها ببین.",
+        "Already queued. Check My requests.",
+      ),
+      LANGUAGE: t(
+        "زیرنویس یوتیوب به این زبان پیدا نشد. برای ترجمه، زبان دیگری از ویدیو لازم است.",
+        "No matching track. Translation needs an existing track.",
+      ),
+      NO_TRACK: t(
+        "زیرنویس قابل دریافت پیدا نشد. ویدیوی دیگری را امتحان کن.",
+        "No captions found. Try another video.",
+      ),
+      SUB_LIMIT: t(
+        "سقف سرویس زیرنویس پر شده. فایل‌های ذخیره‌شده در دسترس‌اند. بعداً دوباره امتحان کن.",
+        "Caption service limit reached. Cached files remain available. Try later.",
+      ),
+      SUB_SERVICE: t(
+        "دریافت زیرنویس کامل نشد. دوباره امتحان کن.",
+        "Caption service unavailable. Please retry.",
+      ),
+      TRANSLATION: t(
+        "ترجمه با زمان‌بندی تطبیق نداشت. نسخه اصلی را دریافت کن.",
+        "Translation did not align. Download the source instead.",
+      ),
+      BLOCKED: t(
+        "مدل نتوانست به این درخواست پاسخ بدهد. ویدیوی دیگری را امتحان کن.",
+        "The model could not answer. Try another video.",
+      ),
+      HTTP_429: t(
+        "سرویس هوش مصنوعی به سقف مصرف رسیده. کمی بعد امتحان کن.",
+        "AI rate limit reached. Please try later.",
+      ),
+      CANCELLED: t("درخواست لغو شد.", "Request cancelled."),
+      OFF: t(
+        "این قابلیت فعلاً غیرفعال است.",
+        "This feature is currently paused.",
+      ),
+    }[code] ||
+    t(
+      "درخواست کامل نشد. عمومی بودن ویدیو را بررسی کن و دوباره امتحان کن.",
+      "Request incomplete. Check that the video is public and try again.",
+    )
+  );
+}
+export function modeName(mode, lang) {
+  const t = local(lang);
+  return {
+    quick: t("خلاصه", "Summary"),
+    deep: t("تحلیل", "Analysis"),
+    timeline: t("فصل‌ها", "Chapters"),
+    ask: t("پرسش", "Question"),
+    sub: t("زیرنویس", "Subtitles"),
+    translate: t("ترجمه زیرنویس", "Subtitle translation"),
+    probe: "Gemini",
+  }[mode];
+}
+export function resultRows(j) {
+  const t = local(j.lang);
+  return [
+    [
+      b(t("باز کردن ویدیو", "Video menu"), "v:" + j.video, "primary"),
+      link(t("تماشا ↗", "Watch ↗"), watch(j.video)),
+    ],
+  ];
+}
+export function permitted(p, mode) {
+  if (mode === "probe") return true;
+  if (mode === "sub") return p.subtitles;
+  if (mode === "translate") return p.subtitles && p.translation;
+  return p.analysis;
+}
+export async function route(c, update) {
+  const { db, user: u, env, tg, page } = c;
+  const cb = update.callback_query;
+  const msg = update.message || {};
+  const text = (msg.text || msg.caption || "").trim();
+  const cmd = text.split(/[@\s]/)[0].toLowerCase();
+  const admin = u.id === Number(env.ADMIN_ID);
+  let a =
+    cb?.data ||
+    {
+      "/start": "home",
+      "/help": "help",
+      "/settings": "settings",
+      "/library": "saved",
+      "/status": "jobs",
+      "/jobs": "jobs",
+      "/cancel": "home",
+      "/admin": "adm",
+      "/quota": "admAI",
+      "/logs": "admStats",
+      "/broadcast": "admNews",
+      "/support": "support",
+    }[cmd] ||
+    "";
+  if (cb && /^act_(quick|desc|full)_/.test(a)) a = "v:" + a.slice(-11);
+  if (cb && a === "admin_panel") a = "adm";
+  if (cb && a === "main_menu") a = "home";
+  if (cb && /^approve_\d+$/.test(a)) a = "admGrant:" + a.slice(8);
+  if (cb && /^reject_\d+$/.test(a)) a = "admBlock:" + a.slice(7);
+  const [type, id, opt, arg] = a.split(":");
+  const settings = db.prefs(),
+    t = local(u.lang);
+  const home = [b(t("⌂  خانه", "⌂  Home"), "home")];
+  const locale = [
+    b("فارسی", "lang:fa", u.lang === "fa" ? "success" : undefined),
+    b("English", "lang:en", u.lang === "en" ? "success" : undefined),
+  ];
+  if (type === "lang" && ["fa", "en"].includes(id)) {
+    db.state(u.id);
+    db.q("UPDATE users SET lang=? WHERE id=?", id, u.id);
+    c.user = db.user(u.id);
+    return route(c, { callback_query: { data: "home" } });
+  }
+  if (!admin && u.status !== "active") {
+    if (u.status === "blocked")
+      return page(
+        t("دسترسی این حساب بسته شده است.", "Access has been disabled."),
+      );
+    if (!settings.registration && u.status !== "pending")
+      return page(t("عضویت جدید فعلاً بسته است.", "Registration is closed."), [
+        locale,
+      ]);
+    if (settings.approval) {
+      if (u.status !== "pending" && type !== "join")
+        return page(
+          t(
+            "<b>خوش آمدی</b>\nبرای تحلیل و دانلود زیرنویس، درخواست عضویت بفرست.",
+            "<b>Welcome</b>\nRequest access for analysis and subtitles.",
+          ),
+          [
+            [b(t("درخواست عضویت", "Request access"), "join", "primary")],
+            locale,
+          ],
+        );
+      if (u.status !== "pending") {
+        db.grant(u.id, "pending");
+        await tg
+          .page(
+            Number(env.ADMIN_ID),
+            "درخواست عضویت\n<b>" +
+              esc(u.name) +
+              "</b>  ·  <code>" +
+              u.id +
+              "</code>",
+            [
+              [
+                b("پذیرش", "admGrant:" + u.id, "success"),
+                b("بررسی", "admUser:" + u.id),
+              ],
+            ],
+          )
+          .catch(() => {});
+      }
+      return page(
+        t(
+          "درخواستت ثبت شده. پس از تأیید خبرت می‌کنم.",
+          "Access requested. You’ll be notified when approved.",
+        ),
+        [locale],
+      );
+    }
+    db.grant(u.id, "active");
+  }
+  const state = u.expires > Date.now() ? u.state : "";
+  if (a && state) db.state(u.id);
+  if (a.startsWith("adm") && admin) return manage(c, a);
+  if (!a && state.startsWith("admText:") && admin && text)
+    return manage(c, state, text);
+  if (a === "support") {
+    db.state(u.id, "support");
+    return page(
+      t(
+        "<b>پیام به پشتیبانی</b>\nمتن و مشخصات تلگرامت برای مدیر فرستاده می‌شود. اطلاعات محرمانه ننویس.",
+        "<b>Contact support</b>\nYour next message and profile go to the admin. Do not include secrets.",
+      ),
+      [home],
+    );
+  }
+  if (!a && state === "support" && text) {
+    db.state(u.id);
+    await tg.page(
+      Number(env.ADMIN_ID),
+      "<b>" +
+        esc(u.name) +
+        "</b>  ·  <code>" +
+        u.id +
+        "</code>\n\n" +
+        esc(text.slice(0, 3000)),
+      [[b("پاسخ", "admInput:reply:" + u.id, "primary")]],
+    );
+    return page(t("پیامت ارسال شد.", "Message sent."), [home]);
+  }
+  if (a === "help")
+    return page(
+      t(
+        "<b>راهنمای استودیو</b>\n\nلینک ویدیوی عمومی، Shorts یا فهرست پخش را بفرست. برای لینک زمان‌دار، کل ویدیو بررسی می‌شود.\n\n<b>SRT</b> برای پخش‌کننده، <b>VTT</b> برای وب و <b>TXT</b> برای خواندن است.\n\nتحلیل و ترجمه با Gemini انجام می‌شود و ممکن است خطا داشته باشد.",
+        "<b>Studio guide</b>\n\nSend a public YouTube video, Short or playlist. Timestamps in links still open the entire video.\n\n<b>SRT</b> for players, <b>VTT</b> for web, <b>TXT</b> for reading.\n\nGemini analysis and translations may contain errors.",
+      ),
+      [[b(t("پیام به پشتیبانی", "Contact support"), "support")], home],
+    );
+  if (type === "format" && ["txt", "srt", "vtt"].includes(id)) {
+    db.q("UPDATE users SET format=? WHERE id=?", id, u.id);
+    u.format = id;
+    a = "settings";
+  }
+  if (a === "settings")
+    return page(
+      t(
+        "<b>تنظیمات من</b>\n\nزبان منو و تحلیل را انتخاب کن. زبان زیرنویس برای هر ویدیو جداست.\n\nقالب پیش‌فرض فایل  ·  ",
+        "<b>Preferences</b>\n\nChoose your menu and analysis language. Subtitle language is independent.\n\nDefault file format  ·  ",
+      ) + u.format.toUpperCase(),
+      [
+        locale,
+        ["srt", "txt", "vtt"].map((f) =>
+          b(
+            f.toUpperCase(),
+            "format:" + f,
+            u.format === f ? "primary" : undefined,
+          ),
+        ),
+        home,
+      ],
+    );
+  if (["saved", "recent"].includes(type)) {
+    const saved = type === "saved",
+      off = Math.min(10000, Math.max(0, parseInt(id) || 0));
+    const list = db.q(
+      "SELECT * FROM shelf WHERE uid=? AND saved>=? ORDER BY updated DESC LIMIT 8 OFFSET ?",
+      u.id,
+      Number(saved),
+      off,
+    );
+    const nav = [];
+    if (off) nav.push(b(t("قبلی", "Previous"), type + ":" + (off - 7)));
+    if (list.length > 7) nav.push(b(t("بعدی", "Next"), type + ":" + (off + 7)));
+    return page(
+      (saved
+        ? t("<b>★  ذخیره‌شده‌ها</b>", "<b>★  Saved</b>")
+        : t("<b>آخرین ویدیوها</b>", "<b>Recent videos</b>")) +
+        (list.length
+          ? ""
+          : t(
+              "\nلینک ویدیو را بفرست تا اینجا به آن برگردی.",
+              "\nSend a video link to start your collection.",
+            )),
+      [
+        ...list
+          .slice(0, 7)
+          .map((row) => [b(row.title.slice(0, 49), "v:" + row.video)]),
+        nav,
+        [
+          b(
+            saved ? t("اخیر", "Recent") : t("ذخیره‌شده‌ها", "Saved"),
+            saved ? "recent" : "saved",
+          ),
+          ...home,
+        ],
+      ],
+    );
+  }
+  if (type === "cancel" && /^\d+$/.test(id)) {
+    db.q(
+      "UPDATE jobs SET status='cancelled',finished=?,question='' WHERE uid=? AND id=? AND status IN ('queued','running')",
+      Date.now(),
+      u.id,
+      Number(id),
+    );
+    a = "jobs";
+  }
+  if (a === "jobs") {
+    const active = db.active(u.id);
+    const history = db.q(
+      "SELECT * FROM jobs WHERE uid=? AND finished>0 AND video!='' ORDER BY finished DESC LIMIT 5",
+      u.id,
+    );
+    return page(
+      t(
+        "<b>درخواست‌های من</b>\n\nمصرف امروز  ",
+        "<b>My requests</b>\n\nToday  ",
+      ) +
+        count(db.day(u.id), u.lang) +
+        " / " +
+        (admin ? "∞" : count(settings.daily, u.lang)) +
+        (active.length
+          ? t("\nبرای لغو روی درخواست بزن.", "\nChoose a task to cancel it.")
+          : t("\nصف تو خالی است.", "\nYour queue is empty.")) +
+        (history.length ? t("\n\n<b>اخیر</b>", "\n\n<b>Recent</b>") : ""),
+      [
+        ...active.map((j) => [
+          b(
+            "×  " + modeName(j.mode, u.lang) + " · " + j.title.slice(0, 26),
+            "cancel:" + j.id,
+            "danger",
+          ),
+        ]),
+        ...history.map((j) => [
+          b(
+            (j.status === "done" ? "✓ " : "– ") + j.title.slice(0, 32),
+            "v:" + j.video,
+          ),
+        ]),
+        [b(t("تازه‌سازی", "Refresh"), "jobs"), ...home],
+      ],
+    );
+  }
+  async function queue(video, mode, lang, format, question = "") {
+    if (!valid(video) || !permitted(settings, mode))
+      return page(failure("OFF", u.lang), [home]);
+    const title =
+      db.one("SELECT title FROM shelf WHERE uid=? AND video=?", u.id, video)
+        ?.title || video;
+    let job;
+    try {
+      job = db.enqueue(
+        u,
+        { video, title, mode, lang, format, question },
+        admin,
+      );
+    } catch (e) {
+      return page(failure(e.message, u.lang), [
+        [b(t("درخواست‌ها", "My requests"), "jobs")],
+        home,
+      ]);
+    }
+    await c.wake();
+    const m = await tg.page(
+      u.id,
+      "◷  <b>" +
+        modeName(mode, u.lang) +
+        "</b>   ·   #" +
+        job.id +
+        "\n" +
+        esc(title) +
+        "\n\n" +
+        t(
+          "در صف است. نتیجه همین‌جا می‌رسد.",
+          "Queued. The result will arrive here.",
+        ),
+      [
+        [
+          b(t("لغو درخواست", "Cancel"), "cancel:" + job.id, "danger"),
+          b(t("وضعیت", "Progress"), "jobs"),
+        ],
+      ],
+    );
+    if (m?.message_id)
+      db.q("UPDATE jobs SET progress=? WHERE id=?", m.message_id, job.id);
+  }
+  if (!a && state.startsWith("ask:") && text) {
+    db.state(u.id);
+    return queue(state.slice(4), "ask", u.lang, u.format, text.slice(0, 750));
+  }
+  if (type === "an" && valid(id) && Object.hasOwn(tasks, opt)) {
+    if (opt === "ask") {
+      db.state(u.id, "ask:" + id);
+      return page(
+        t(
+          "<b>از ویدیو بپرس</b>\nسؤالت را در یک پیام بفرست. مثلاً «کجا روش دوم را توضیح می‌دهد؟»",
+          "<b>Ask about the video</b>\nSend one question, e.g. “Where does the second method start?”",
+        ),
+        [[b(t("بازگشت", "Back"), "v:" + id)]],
+      );
+    }
+    return queue(id, opt, u.lang, u.format);
+  }
+  if (type === "sub" && !settings.subtitles)
+    return page(failure("OFF", u.lang), [home]);
+  if (type === "sub" && valid(id) && settings.subtitles) {
+    const f = ["srt", "vtt", "txt"].includes(opt) ? opt : u.format;
+    const row = (code, name) => [
+      b(
+        name + "  ·  " + f.toUpperCase(),
+        "file:" + id + ":" + code + ":" + f,
+        "primary",
+      ),
+    ];
+    return page(
+      t(
+        "<b>زیرنویس یوتیوب</b>\n\nنسخه دستی یا خودکار یوتیوب را دریافت کن. اگر زبان انتخابی موجود نباشد، قبل از ترجمه از تو می‌پرسم.\n\n<blockquote>فقط شناسه عمومی ویدیو و زبان برای FreeTranscriptAPI فرستاده می‌شود.</blockquote>\n\nقالب فایل را انتخاب کن.",
+        "<b>YouTube subtitles</b>\n\nDownload a creator or auto-generated track. If unavailable, you can choose translation separately.\n\n<blockquote>Only the public video ID and language go to FreeTranscriptAPI.</blockquote>\n\nChoose a file type.",
+      ),
+      [
+        ["srt", "vtt", "txt"].map((x) =>
+          b(
+            x.toUpperCase(),
+            "sub:" + id + ":" + x,
+            x === f ? "success" : undefined,
+          ),
+        ),
+        row("fa", "فارسی"),
+        row("en", "English"),
+        [b(t("‹ ویدیو", "‹ Video"), "v:" + id), ...home],
+      ],
+    );
+  }
+  if (
+    ["file", "translate"].includes(type) &&
+    valid(id) &&
+    ["fa", "en"].includes(opt) &&
+    ["srt", "vtt", "txt"].includes(arg)
+  )
+    return queue(id, type === "file" ? "sub" : "translate", opt, arg);
+  if (["save", "unsave", "v"].includes(type) && valid(id)) {
+    if (type !== "v")
+      db.q(
+        "UPDATE shelf SET saved=? WHERE uid=? AND video=?",
+        Number(type === "save"),
+        u.id,
+        id,
+      );
+    return video(id);
+  }
+  async function video(videoId, original = false) {
+    const info = await metadata(env, videoId);
+    db.visit(u.id, videoId, info.title);
+    const saved = db.one(
+      "SELECT saved FROM shelf WHERE uid=? AND video=?",
+      u.id,
+      videoId,
+    ).saved;
+    const rows = [];
+    if (settings.subtitles)
+      rows.push([
+        b(
+          t("↓  زیرنویس فارسی و انگلیسی", "↓  English & Persian subtitles"),
+          "sub:" + videoId,
+          "primary",
+        ),
+      ]);
+    if (settings.analysis) {
+      const action = (label, mode) => b(label, "an:" + videoId + ":" + mode);
+      rows.push(
+        [
+          action(t("خلاصه سریع", "Quick summary"), "quick"),
+          action(t("تحلیل کامل", "Deep dive"), "deep"),
+        ],
+        [
+          action(t("زمان‌بندی", "Chapters"), "timeline"),
+          action(t("پرسش از ویدیو", "Ask a question"), "ask"),
+        ],
+      );
+    }
+    rows.push([
+      b(
+        saved ? t("★ ذخیره شد", "★ Saved") : t("☆ ذخیره", "☆ Save"),
+        (saved ? "unsave:" : "save:") + videoId,
+      ),
+      { text: t("کپی لینک", "Copy link"), copy_text: { text: watch(videoId) } },
+      ...home,
+    ]);
+    return page(
+      "<b>" +
+        esc(info.title) +
+        "</b>" +
+        (info.author ? "\n" + esc(info.author) : "") +
+        "\n\n" +
+        (original ? t("ویدیوی کامل مبناست. ", "Using the full video. ") : "") +
+        '<a href="' +
+        watch(videoId) +
+        '">' +
+        t("تماشا در یوتیوب ↗", "Watch on YouTube ↗") +
+        "</a>",
+      rows,
+      watch(videoId),
+    );
+  }
+  const items = parseLinks(msg);
+  if (items.length) {
+    if (items.length === 1 && items[0].id) return video(items[0].id);
+    let ids = items.filter((x) => x.id).map((x) => x.id);
+    if (!ids.length) ids = await collection(items[0]).catch(() => []);
+    if (ids.length === 1) return video(ids[0], true);
+    if (!ids.length)
+      return page(
+        t(
+          "فهرست پیدا نشد. لینک مستقیم ویدیو را بفرست.",
+          "No public list found. Send a direct video link.",
+        ),
+        [home],
+      );
+    const titles = [];
+    for (let i = 0; i < ids.length; i += 4)
+      titles.push(
+        ...(await Promise.all(
+          ids.slice(i, i + 4).map((v) => metadata(env, v)),
+        )),
+      );
+    return page(
+      t(
+        "<b>انتخاب ویدیو</b>  ·  تا ۱۲ مورد",
+        "<b>Choose a video</b>  ·  up to 12",
+      ),
+      [
+        ...ids.map((v, i) => [
+          link("↗ " + (i + 1), watch(v)),
+          b(titles[i].title.slice(0, 45), "v:" + v),
+        ]),
+        home,
+      ],
+    );
+  }
+  if (text && !a)
+    return page(
+      t(
+        "<b>لینک ویدیو پیدا نشد</b>\nاز دکمه اشتراک‌گذاری یوتیوب، لینک را کپی کن و اینجا بفرست.",
+        "<b>No video link found</b>\nUse Share in YouTube and paste the copied link here.",
+      ),
+      [[b(t("راهنما", "Help"), "help"), ...home]],
+    );
+  const rows = [
+    [
+      b(t("★  کتابخانه", "★  Library"), "saved", "primary"),
+      b(t("درخواست‌ها", "My requests"), "jobs"),
+    ],
+    [
+      b(t("زبان و تنظیمات", "Language"), "settings"),
+      b(t("راهنما", "Help"), "help"),
+    ],
+  ];
+  if (settings.donation)
+    rows.push([link(t("حمایت از ربات", "Support the bot"), settings.donation)]);
+  if (admin) rows.push([b("⚙  مدیریت", "adm")]);
+  return page(
+    t(
+      "<b>استودیوی یوتیوب</b>\n\nلینک ویدیو را بفرست.\n\n<blockquote>زیرنویس فارسی و انگلیسی\nخلاصه و فصل‌های قابل پخش\nپاسخ به پرسش‌های ویدیویی</blockquote>",
+      "<b>YouTube Studio</b>\n\nSend a video link.\n\n<blockquote>English and Persian subtitles\nSummaries and linked chapters\nQuestions about your video</blockquote>",
+    ),
+    rows,
+  );
+}
