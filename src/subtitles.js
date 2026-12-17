@@ -6,7 +6,7 @@ async function read(env, path, id, lang) {
   const params = new URLSearchParams({ video_url: id });
   if (lang) params.set("lang", lang);
   const options = { redirect: "manual", signal: AbortSignal.timeout(17000) };
-  if (env.TRANSCRIPT_KEY) options.headers = { "x-api-key": env.TRANSCRIPT_KEY };
+  if (env.TRANSCRIPT_KEY) options.headers = { Authorization: "Bearer " + env.TRANSCRIPT_KEY };
   const r = await fetch(root + path + "?" + params, options);
   if (r.status === 429) throw Error("SUB_LIMIT");
   if (r.status === 404) throw Error("NO_TRACK");

@@ -367,3 +367,21 @@ test("broadcast requires preview and can be cancelled, panel routes", async (t) 
   assert.equal(f.store.one("SELECT status FROM notices").status, "cancelled");
   assert.ok(!f.calls.some((c) => c.chat_id === 2));
 });
+
+test("optional transcript key stays in provider headers", async (t) => {
+  const env = {
+    TRANSCRIPT_KEY: "test-only",
+    BOT_KV: { get: async () => null, put: async () => {} },
+  };
+  let seen = 0;
+  t.mock.method(globalThis, "fetch", async (url, opts) => {
+    assert.equal(new URL(url).origin, "https://api.freetranscriptapi.com");
+    assert.equal(opts.headers.Authorization, "Bearer test-only");
+    assert.equal(url.includes("test-only"), false);
+    assert.equal(opts.redirect, "manual");
+    seen++;
+    return Response.json(url.includes("languages?") ? { languages: [] } : track);
+  });
+  await subtitle(env, id, "en", false);
+  assert.equal(seen, 2);
+});
