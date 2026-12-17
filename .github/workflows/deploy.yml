@@ -6,13 +6,19 @@ on:
       - main
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   deploy:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     name: Deploy Worker
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -27,3 +33,29 @@ jobs:
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+      - name: Check production webhook protection
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          node --input-type=module <<'JS'
+          const base = "https://api.cloudflare.com/client/v4/accounts/" + process.env.CLOUDFLARE_ACCOUNT_ID;
+          const info = await fetch(base + "/workers/subdomain", {
+            headers: { Authorization: "Bearer " + process.env.CLOUDFLARE_API_TOKEN },
+            redirect: "error"
+          });
+          if (!info.ok) throw Error("Unable to check Worker origin");
+          const sub = (await info.json()).result.subdomain;
+          if (!/^[a-z0-9-]+$/.test(sub)) throw Error("Invalid subdomain");
+          const url = "https://youtube-analyzer-bot." + sub + ".workers.dev";
+          for (let attempt = 0; attempt < 6; attempt++) {
+            const response = await fetch(url, {method: "POST", body: "{}", redirect: "error"});
+            if (response.status === 403 && await response.text() === "Forbidden") {
+              console.log("Production webhook rejects unauthenticated requests.");
+              process.exit(0);
+            }
+            await new Promise(resolve => setTimeout(resolve, 3000));
+          }
+          throw Error("Webhook protection check failed");
+          JS
