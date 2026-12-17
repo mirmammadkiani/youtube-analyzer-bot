@@ -1,4 +1,5 @@
 # Cloudflare Workers Environment Variables (.dev.vars)
+WEBHOOK_SECRET=
 # Copy this file to .dev.vars for local development or set via `wrangler secret put <KEY>`
 
 TELEGRAM_TOKEN=your_telegram_bot_token_here
