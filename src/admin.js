@@ -1,6 +1,6 @@
 import { quotaSnapshot } from "./sources.js";
 import { b, esc, count, link } from "./telegram.js";
-import { getKeys, labels } from "./ai.js";
+import { getKeys, labels, rotation } from "./ai.js";
 const back = [b("⌂  مدیریت", "adm"), b("خانه", "home")];
 const flags = {
   registration: "عضوگیری",
@@ -244,11 +244,22 @@ export async function manage(c, data, input = "") {
     db.set("prefs", { ...p, model: x });
     return manage(c, "admAI");
   }
-  if (data === "admAI")
+  if (data === "admAI") {
+    const state = rotation(env);
+    const stats = state.counts.length
+      ? "\nانتخاب نوبتی امروز به وقت تهران\n" +
+        state.counts
+          .map((n, i) => "کلید " + count(i + 1) + "  ·  " + count(n))
+          .join("\n") +
+        "\nنوبت بعدی  " +
+        count(state.next + 1)
+      : "";
     return show(
       "<b>مدل اصلی</b>\n" +
         count(getKeys(env).length) +
-        " کلید تنظیم شده\nکلیدها و رمز وبهوک فقط در Cloudflare نگهداری می‌شوند.\n\nتست اتصال از سهمیه واقعی استفاده می‌کند.",
+        " کلید تنظیم شده\n" +
+        stats +
+        "\n\nآزمون همه، برای هر کلید یک درخواست واقعی به مدل اصلی می‌فرستد و از سهمیه مصرف می‌کند.",
       [
         ...Object.entries(labels).map(([key, title]) => [
           b(
@@ -257,19 +268,27 @@ export async function manage(c, data, input = "") {
             p.model === key ? "primary" : undefined,
           ),
         ]),
+        [b("آزمون همهٔ کلیدها", "admProbeAll", "primary")],
         [
-          b("تست اتصال مدل اصلی", "admProbe"),
+          b("تست کلید بعدی", "admProbe"),
           link("سهمیه گوگل", "https://aistudio.google.com/rate-limit"),
         ],
       ],
     );
-  if (data === "admProbe") {
+  }
+  if (data === "admProbe" || data === "admProbeAll") {
     const existing = db.active(u.id);
     if (existing.length >= 3 || existing.some((x) => x.mode === "probe"))
       return show("یک تست یا چند درخواست دیگر در صف است. کمی بعد امتحان کن.");
     const id = db.enqueue(
       u,
-      { video: "", title: "تست مدل", mode: "probe", lang: "fa", format: "txt" },
+      {
+        video: "",
+        title: "تست مدل",
+        mode: "probe",
+        lang: "fa",
+        format: data === "admProbeAll" ? "all" : "txt",
+      },
       true,
     ).id;
     await c.wake();

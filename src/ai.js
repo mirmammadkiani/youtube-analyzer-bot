@@ -25,7 +25,7 @@ export function getKeys(env) {
     try {
       keys = JSON.parse(keys);
     } catch {
-      keys = keys.split(",");
+      keys = keys.split(/[,\r\n]+/);
     }
   }
   return [
@@ -37,6 +37,32 @@ export function getKeys(env) {
         .filter(Boolean),
     ),
   ].slice(0, 10);
+}
+
+// The single Studio object assigns slots synchronously, before any network I/O.
+// Store only the ordinal and daily selection counts, never credential values.
+const volatile = new WeakMap();
+export function rotation(env) {
+  const size = getKeys(env).length;
+  const prev = env.aiStore?.get("ai:rotation") ?? volatile.get(env);
+  const day = Math.floor((Date.now() + 12600000) / 86400000);
+  return {
+    day,
+    next: size ? (prev?.next || 0) % size : 0,
+    counts: Array.from({ length: size }, (_, i) =>
+      prev?.day === day ? prev.counts[i] || 0 : 0,
+    ),
+  };
+}
+function choose(env) {
+  const state = rotation(env);
+  const slot = state.next;
+  if (!state.counts.length) throw Error("NO_KEY");
+  state.counts[slot]++;
+  state.next = (slot + 1) % state.counts.length;
+  if (env.aiStore) env.aiStore.set("ai:rotation", state);
+  else volatile.set(env, state);
+  return slot;
 }
 
 async function generate(key, model, parts, limit, timeout, structured = false) {
@@ -70,6 +96,11 @@ async function generate(key, model, parts, limit, timeout, structured = false) {
       }),
     },
   );
+  if (r.status === 400) {
+    const data = await r.json().catch(() => null);
+    if (data?.error?.details?.some?.((d) => d.reason === "API_KEY_INVALID"))
+      throw Error("INVALID_KEY");
+  }
   if (!r.ok) throw Error("HTTP_" + r.status);
   const body = await r.text();
   const frames = stream
@@ -102,10 +133,15 @@ async function generate(key, model, parts, limit, timeout, structured = false) {
 
 export async function runModel(env, order, parts, limit, options = {}) {
   const keys = getKeys(env);
+  const first = choose(env);
+  const invalid = new Set();
   const end = Date.now() + (options.budget || 72000);
   let failure = "NO_KEY";
   for (const model of order) {
-    for (const [i, key] of keys.entries()) {
+    for (let offset = 0; offset < keys.length; offset++) {
+      const i = (first + offset) % keys.length;
+      if (invalid.has(i)) continue;
+      const key = keys[i];
       const remaining = end - Date.now();
       if (remaining < 900) throw Error(failure);
       const ms = Math.min(
@@ -124,11 +160,14 @@ export async function runModel(env, order, parts, limit, options = {}) {
           key: i + 1,
         };
       } catch (e) {
-        failure = /^(HTTP_\d+|NO_CONTENT|BLOCKED|TRUNCATED)$/.test(e.message)
+        failure = /^(HTTP_\d+|INVALID_KEY|NO_CONTENT|BLOCKED|TRUNCATED)$/.test(
+          e.message,
+        )
           ? e.message
           : "TIMEOUT";
         if (failure === "BLOCKED") throw Error(failure);
-        if (!["HTTP_401", "HTTP_403"].includes(failure)) break;
+        if (["HTTP_401", "INVALID_KEY"].includes(failure)) invalid.add(i);
+        else if (failure !== "HTTP_403") break;
       }
     }
   }
@@ -260,4 +299,43 @@ export async function speechCaptions(env, id, lang, settings) {
     return { start, end, text: c.text.replace(/\s+/g, " ").trim() };
   });
   return { lang, generated: true, model: r.model, lines };
+}
+
+// Pin each admin check to exactly one key and one model. No automatic fallback.
+export async function probeKeys(env, model, check) {
+  const results = [];
+  for (const [index, key] of getKeys(env).entries()) {
+    check();
+    const label =
+      key.length >= 20 && /^[\w-]+$/.test(key)
+        ? "••••" + key.slice(-4)
+        : "••••";
+    const start = Date.now();
+    let status = "OK",
+      tokens = 0;
+    try {
+      const answer = await generate(
+        key,
+        model,
+        [{ text: "Reply with exactly OK." }],
+        512,
+        24000,
+      );
+      tokens = answer.tokens;
+    } catch (e) {
+      status = /^(HTTP_\d+|INVALID_KEY|NO_CONTENT|BLOCKED|TRUNCATED)$/.test(
+        e.message,
+      )
+        ? e.message
+        : "TIMEOUT";
+    }
+    results.push({
+      number: index + 1,
+      label,
+      status,
+      tokens,
+      ms: Date.now() - start,
+    });
+  }
+  return results;
 }

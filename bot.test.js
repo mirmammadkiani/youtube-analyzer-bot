@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import worker, { Studio } from "./worker.js";
 import { parseLinks, watch } from "./src/youtube.js";
 import { normalize, exportFiles, subtitle } from "./src/subtitles.js";
-import { analyze } from "./src/ai.js";
+import { analyze, runModel } from "./src/ai.js";
 import { renderArticle } from "./src/telegram.js";
 
 const id = "DHjqpvDnNGE";
@@ -211,7 +211,9 @@ async function app(t) {
     }
     if (u.hostname === "generativelanguage.googleapis.com") {
       const body = JSON.parse(opts.body);
-      api.push({ url: raw, body });
+      api.push({ url: raw, body, slot: opts.headers["x-goog-api-key"] });
+      if (f.reject === api.at(-1).slot)
+        return new Response("", { status: 403 });
       if (f.aiLimit) return new Response("", { status: 429 });
       if (f.fail || (f.failPrimary && raw.includes("hydrogen")))
         return new Response("", { status: 503 });
@@ -596,4 +598,79 @@ test("language fallback keeps original auto metadata and caches the chosen trans
   assert.equal(f.ttls.get("v3:translated:" + id + ":fa"), 90 * 86400);
   assert.equal(f.api.length, 1);
   assert.equal(f.probes.length, 3);
+});
+
+test("three Gemini keys rotate across concurrent jobs and saved cursor, skipping cache hits", async (t) => {
+  const f = await app(t);
+  f.env.GEMINI_KEYS = '["key_A","key_B","key_A","key_C"]';
+  const env = f.room.env;
+  const answers = await Promise.all(
+    Array.from({ length: 3 }, () =>
+      runModel(env, ["flash"], [{ text: "demo" }], 32),
+    ),
+  );
+  assert.deepEqual(
+    answers.map((x) => x.key),
+    [1, 2, 3],
+  );
+  await analyze(env, id, "quick", "fa", f.store.prefs());
+  await analyze(env, id, "quick", "fa", f.store.prefs());
+  await runModel(
+    { ...f.env, aiStore: f.store },
+    ["flash"],
+    [{ text: "demo" }],
+    32,
+  );
+  assert.deepEqual(
+    f.api.map((a) => a.slot),
+    ["key_A", "key_B", "key_C", "key_A", "key_B"],
+  );
+  assert.deepEqual(f.store.get("ai:rotation").counts, [2, 2, 1]);
+  assert.doesNotMatch(JSON.stringify(f.store.get("ai:rotation")), /key_/);
+});
+test("authorization fallback reports correct original key number", async (t) => {
+  const f = await app(t);
+  f.env.GEMINI_KEYS = "key_A, key_B, key_C";
+  f.reject = "key_A";
+  const result = await runModel(f.room.env, ["lite"], [{ text: "demo" }], 32);
+  assert.equal(result.key, 2);
+  assert.deepEqual(
+    f.api.map((a) => a.slot),
+    ["key_A", "key_B"],
+  );
+});
+test("admin-only pinned tests report each key once without fallback or full credentials", async (t) => {
+  const f = await app(t);
+  const keys = ["1234", "abcd", "9810"].map(
+    (s) => "dummy-private-credential-" + s,
+  );
+  f.env.GEMINI_KEYS = keys.join("\n");
+  f.reject = keys[1];
+  await f.run("admProbeAll", 2);
+  await f.drain();
+  assert.equal(f.api.length, 0);
+  await f.run("admAI", 1);
+  assert.ok(
+    f
+      .last()
+      .reply_markup.inline_keyboard.flat()
+      .some((x) => x.callback_data === "admProbeAll"),
+  );
+  await f.run("admProbeAll", 1);
+  await f.drain();
+  assert.deepEqual(
+    f.api.map((a) => a.slot),
+    keys,
+  );
+  const report = f.calls.find((c) => c.text?.includes("HTTP_403"));
+  assert.equal(report.chat_id, 1);
+  assert.match(
+    report.text,
+    /1234[\s\S]*OK[\s\S]*abcd[\s\S]*HTTP_403[\s\S]*9810[\s\S]*OK/,
+  );
+  assert.doesNotMatch(
+    JSON.stringify([f.calls, [...f.kv], f.store.q("SELECT * FROM jobs")]),
+    /dummy-private-credential/,
+  );
+  assert.equal(f.store.get("ai:rotation"), null);
 });

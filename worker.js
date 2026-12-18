@@ -1,7 +1,7 @@
 import { Store } from "./src/store.js";
 import { Telegram, b, commands, esc, local } from "./src/telegram.js";
 import { route, permitted, failure, resultRows, modeName } from "./src/ui.js";
-import { analyze, runModel, labels } from "./src/ai.js";
+import { analyze, runModel, labels, probeKeys } from "./src/ai.js";
 import { deliver } from "./src/delivery.js";
 
 const ok = () => new Response("OK");
@@ -55,9 +55,9 @@ export default {
 export class Studio {
   constructor(ctx, env) {
     this.ctx = ctx;
-    this.env = env;
     this.tg = new Telegram(env.TELEGRAM_TOKEN);
     this.db = new Store(ctx.storage.sql);
+    this.env = Object.assign(Object.create(env), { aiStore: this.db });
     this.admin = Number(env.ADMIN_ID);
     this.uploads = new Map();
     this.busy = false;
@@ -243,7 +243,40 @@ export class Studio {
         [[b(t("لغو", "Cancel"), "cancel:" + j.id, "danger")]],
       );
       const rows = resultRows({ ...j, lang: user.lang });
-      if (j.mode === "probe") {
+      if (j.mode === "probe" && j.format === "all") {
+        if (j.uid !== this.admin) throw Error("OFF");
+        const model = db.prefs().model;
+        const checks = await probeKeys(env, model, check);
+        check();
+        const lines = checks.map(
+          (x) =>
+            (x.status === "OK" ? "✅" : "⚠️") +
+            " کلید " +
+            x.number +
+            "   <code>" +
+            x.label +
+            "</code>\n<code>" +
+            x.status +
+            " · " +
+            x.ms +
+            " ms</code>",
+        );
+        await tg.page(
+          this.admin,
+          "<b>آزمون جداگانهٔ کلیدها · " +
+            labels[model] +
+            "</b>\n\n" +
+            (lines.join("\n\n") || "کلیدی ثبت نشده است.") +
+            "\n\nهر کلید فقط با مدل انتخاب‌شده بررسی شد. خطای 429 یعنی محدودیت درخواست.",
+          [[b("مدل و کلیدها", "admAI")]],
+        );
+        tokens = checks.reduce((sum, c) => sum + c.tokens, 0);
+        result =
+          "PROBE_" +
+          checks.filter((x) => x.status === "OK").length +
+          "_OF_" +
+          checks.length;
+      } else if (j.mode === "probe") {
         const p = db.prefs(),
           r = await runModel(
             env,
