@@ -773,3 +773,100 @@ test("a rejected key is skipped on future requests and all-key Lite test is pinn
   assert.ok(f.api.slice(-2).every((x) => x.url.includes("flash-lite")));
   assert.equal(f.store.prefs().model, "hydrogen");
 });
+
+test("short YouTube transcripts survive uploads and file_id reuse without markup parsing", async (t) => {
+  const f = await app(t);
+  for (const uid of [1, 2]) {
+    await f.run("file:" + id + ":en:srt", uid);
+    await f.drain();
+  }
+  const docs = f.calls.filter((c) => c.method === "sendDocument");
+  assert.equal(docs.length, 2);
+  assert.equal(typeof docs[1].document, "string");
+  for (const doc of docs) {
+    assert.match(doc.caption, /<demo> & test next/);
+    assert.ok(doc.caption.length <= 1024);
+    assert.equal(doc.parse_mode, undefined);
+  }
+  assert.equal(f.api.length, 0);
+});
+test("long Persian captions arrive as RTL rich text with safe links, even for pre-reader file IDs", async (t) => {
+  const f = await app(t);
+  const lines = Array.from({ length: 80 }, (_, i) => ({
+    start: i * 15000,
+    end: i * 15000 + 1000,
+    text: "این یک آزمایش <b> & سلام است.",
+  }));
+  f.kv.set("v3:track:" + id + ":fa", JSON.stringify({ lang: "fa", lines }));
+  f.store.writeFile("sub/" + id + "/fa/vtt", { ids: ["oldref"], kind: "auto" });
+  await f.run("file:" + id + ":fa:vtt");
+  await f.drain();
+  const doc = f.calls.find((c) => c.document);
+  assert.equal(doc.document, "oldref");
+  assert.ok(doc.caption.length <= 1024);
+  const rich = f.calls.find((c) => c.rich_message);
+  assert.equal(rich.rich_message.is_rtl, true);
+  assert.equal(rich.rich_message.skip_entity_detection, true);
+  assert.ok(rich.reply_parameters.message_id > 0);
+  assert.match(rich.rich_message.html, /&lt;b&gt; &amp;/);
+  assert.match(rich.rich_message.html, /&amp;t=\d+s/);
+  assert.equal(rich.rich_message.html.match(/سلام/g).length, 80);
+  assert.equal(f.api.length + f.probes.length, 0);
+});
+test("very long reader has lossless, owner-only pages within Telegram limits", async (t) => {
+  const f = await app(t);
+  f.track = {
+    language: "en",
+    transcript: [{ start: 0, duration: 20, text: "🎬".repeat(41000) }],
+  };
+  await f.run("file:" + id + ":en:txt");
+  await f.drain();
+  const messages = () => f.calls.filter((c) => c.rich_message);
+  const next = () =>
+    messages().at(-1).reply_markup?.inline_keyboard[0][0].callback_data;
+  assert.equal(messages().length, 1);
+  assert.ok(next().startsWith("read:"));
+  await f.run(next(), 1);
+  assert.equal(messages().length, 1);
+  while (next() && messages().length < 5) await f.run(next());
+  assert.equal(messages().length, 3);
+  assert.equal(next(), undefined);
+  let length = 0;
+  for (const msg of messages()) {
+    const html = msg.rich_message.html;
+    assert.ok(html.replace(/<[^>]+>/g, "").length <= 32768);
+    assert.ok(html.isWellFormed());
+    assert.equal(msg.rich_message.is_rtl, false);
+    length += html.match(/🎬/gu).length;
+  }
+  assert.equal(length, 41000);
+  assert.equal(f.probes.length, 2);
+});
+test("rejected rich messages fall back to bounded, plain continuation messages", async (t) => {
+  const f = await app(t);
+  f.noRich = true;
+  f.track = {
+    language: "en",
+    transcript: [{ start: 0, duration: 20, text: "<text> & 🎬 ".repeat(1000) }],
+  };
+  await f.run("file:" + id + ":en:txt");
+  await f.drain();
+  const pages = () =>
+    f.calls.filter((c) => c.method === "sendMessage" && c.text.includes("🎬"));
+  const next = () =>
+    pages().at(-1)?.reply_markup?.inline_keyboard[0][0].callback_data;
+  while (next() && pages().length < 6) await f.run(next());
+  assert.ok(
+    pages().every(
+      (p) => p.text.length <= 4096 && !p.parse_mode && p.text.isWellFormed(),
+    ),
+  );
+  assert.equal(
+    pages()
+      .map((p) => p.text)
+      .join("")
+      .match(/🎬/gu).length,
+    1000,
+  );
+  assert.equal(f.store.one("SELECT status FROM jobs").status, "done");
+});

@@ -1,9 +1,13 @@
-import { exportFiles, generateCaptions, subtitle } from "./subtitles.js";
+import {
+  fileKey,
+  restoreText,
+  saveText,
+  withText,
+  sendText,
+} from "./reader.js";
+import { exportParts, generateCaptions, subtitle } from "./subtitles.js";
 import { local } from "./telegram.js";
 
-export function fileKey(j) {
-  return [j.mode, j.video, j.lang, j.format].join("/");
-}
 function caption(job, desc, lang, index, size) {
   const t = local(lang);
   const label = {
@@ -36,18 +40,46 @@ export async function deliver(studio, job, user, check, rows) {
     await uploads.get(key).catch(() => {});
     check();
   }
+  const sendPart = async (kind, i, total, send) => {
+    const preview = withText(
+      db,
+      job,
+      i,
+      caption(job, kind, user.lang, i, total),
+      i === total - 1 ? rows : [],
+      user.lang,
+    );
+    check();
+    const sent = await send(preview.caption, preview.rows);
+    if (preview.page) {
+      check();
+      // The document has already arrived. A failed follow-up can be reopened
+      // from its Read transcript button without resending the document.
+      await sendText(
+        tg,
+        job,
+        i,
+        user.lang,
+        0,
+        preview.page,
+        sent?.message_id,
+      ).catch(() => {});
+    }
+    return sent;
+  };
   const work = async () => {
     let existing = db.readFile(key);
     let start = 0;
     if (existing) {
+      await restoreText(studio, job, existing);
       for (const [i, id] of existing.ids.entries()) {
         check();
         try {
-          await tg.resend(
-            job.uid,
-            id,
-            caption(job, existing.kind, user.lang, i, existing.ids.length),
-            i === existing.ids.length - 1 ? rows : [],
+          await sendPart(
+            existing.kind,
+            i,
+            existing.ids.length,
+            (label, buttons) => tg.resend(job.uid, id, label, buttons),
           );
           start++;
         } catch (e) {
@@ -77,7 +109,7 @@ export async function deliver(studio, job, user, check, rows) {
         : output.auto
           ? "auto"
           : "youtube";
-    const parts = [...exportFiles(output.lines, job.format)];
+    const parts = [...exportParts(output.lines, job.format)];
     const ids = existing?.ids.slice(0, start) || [];
     for (let i = start; i < parts.length; i++) {
       check();
@@ -91,12 +123,9 @@ export async function deliver(studio, job, user, check, rows) {
         suffix +
         "." +
         job.format;
-      const sent = await tg.file(
-        job.uid,
-        name,
-        parts[i],
-        caption(job, kind, user.lang, i, parts.length),
-        i === parts.length - 1 ? rows : [],
+      saveText(db, job, i, parts[i].cues);
+      const sent = await sendPart(kind, i, parts.length, (label, buttons) =>
+        tg.file(job.uid, name, parts[i].content, label, buttons),
       );
       const id = sent?.document?.file_id;
       if (typeof id === "string" && id) ids.push(id);

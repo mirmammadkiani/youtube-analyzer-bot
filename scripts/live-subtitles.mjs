@@ -1,4 +1,5 @@
 // Opt-in test: no Telegram or Gemini credentials, no writes to the production store.
+import { saveText, withText, sendText } from "../src/reader.js";
 import assert from "node:assert/strict";
 import { subtitle, exportFiles } from "../src/subtitles.js";
 const db = new Map(),
@@ -50,7 +51,47 @@ for (const [id, lang, pattern] of [
   const txt = [...exportFiles(cached.lines, "txt")].join("");
   assert.ok(pattern.test(txt), "content mismatch " + id + " in txt");
   assert.equal(calls.length, used);
+  const store = {
+    readPages: (k) => db.get(k),
+    writePages: (k, v) => db.set(k, v),
+  };
+  const job = {
+    id: 1,
+    title: id,
+    video: id,
+    lang,
+    uid: 1,
+    mode: "sub",
+    format: "srt",
+  };
+  saveText(store, job, 0, item.lines);
+  const preview = withText(store, job, 0, id, [], lang);
+  assert.ok(preview.caption.length <= 1024);
+  let delivery = "caption";
+  if (preview.page) {
+    await sendText(
+      {
+        call: async (method, body) => {
+          assert.equal(method, "sendRichMessage");
+          delivery = method;
+          assert.equal(body.rich_message.is_rtl, lang === "fa");
+          assert.ok(pattern.test(body.rich_message.html));
+          assert.ok(
+            body.rich_message.html.replace(/<[^>]+>/g, "").length <= 32768,
+          );
+        },
+      },
+      job,
+      0,
+      lang,
+      0,
+      preview.page,
+      1,
+    );
+  } else assert.ok(pattern.test(preview.caption));
+  assert.equal(calls.length, used);
   console.log({
+    delivery,
     id,
     lang,
     auto: item.auto,

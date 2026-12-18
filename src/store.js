@@ -52,6 +52,8 @@ export class Store {
         END;
       CREATE TABLE IF NOT EXISTS deferred (job INTEGER PRIMARY KEY,due INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS waiting ON deferred(due);
+      CREATE TABLE IF NOT EXISTS reading (ref TEXT PRIMARY KEY, expires INTEGER NOT NULL, payload TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS reading_expiry ON reading(expires);
       CREATE TABLE IF NOT EXISTS documents (ref TEXT PRIMARY KEY, expires INTEGER NOT NULL, payload TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS file_expiry ON documents(expires);
       CREATE TABLE IF NOT EXISTS notices (id INTEGER PRIMARY KEY AUTOINCREMENT,body TEXT,status TEXT,after_id INTEGER DEFAULT 0,
@@ -239,6 +241,22 @@ export class Store {
       Date.now(),
     );
   }
+  writePages(key, pages) {
+    this.q(
+      "INSERT OR REPLACE INTO reading VALUES(?,?,?)",
+      key,
+      Date.now() + 90 * 86400000,
+      JSON.stringify(pages),
+    );
+  }
+  readPages(key) {
+    const row = this.one(
+      "SELECT payload FROM reading WHERE ref=? AND expires>?",
+      key,
+      Date.now(),
+    );
+    return row ? JSON.parse(row.payload) : null;
+  }
   readFile(key) {
     const row = this.one(
       "SELECT payload FROM documents WHERE ref=? AND expires>?",
@@ -313,6 +331,7 @@ export class Store {
     const now = Date.now();
     this.q("DELETE FROM events WHERE created<?", now - 7 * 86400000);
     this.q("DELETE FROM documents WHERE expires<=?", now);
+    this.q("DELETE FROM reading WHERE expires<=?", now);
     this.q(
       "DELETE FROM deferred WHERE job NOT IN (SELECT id FROM jobs WHERE status='queued')",
     );

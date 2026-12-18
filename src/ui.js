@@ -1,3 +1,4 @@
+import { readMore } from "./reader.js";
 import { b, esc, link, local, count } from "./telegram.js";
 import { valid, parseLinks, metadata, collection, watch } from "./youtube.js";
 import { manage } from "./admin.js";
@@ -194,6 +195,10 @@ export async function route(c, update) {
   if (a.startsWith("adm") && admin) return manage(c, a);
   if (!a && state.startsWith("admText:") && admin && text)
     return manage(c, state, text);
+  if (type === "read" && /^read:\d{1,15}:\d{1,5}:\d{1,7}:\d{1,2}$/.test(a)) {
+    if (!settings.subtitles) return tg.page(u.id, failure("OFF", u.lang));
+    return readMore(c, +id, +opt, +arg, +a.split(":")[4]);
+  }
   if (a === "support") {
     db.state(u.id, "support");
     return page(
@@ -409,8 +414,8 @@ export async function route(c, update) {
     ];
     return page(
       t(
-        "<b>زیرنویس یوتیوب</b>\n\nنسخه دستی یا خودکار یوتیوب را دریافت کن. اگر زبان انتخابی موجود نباشد، قبل از ترجمه از تو می‌پرسم.\n\n<blockquote>اول یوتیوب را بررسی می‌کنم. در صورت نیاز، فقط لینک عمومی و زبان به TranscribeYouTube یا FreeTranscriptAPI می‌رسد.</blockquote>\n\nقالب فایل را انتخاب کن.",
-        "<b>YouTube subtitles</b>\n\nDownload a creator or auto-generated track. If unavailable, you can choose translation separately.\n\n<blockquote>YouTube first. If needed, only the public link and language go to TranscribeYouTube or FreeTranscriptAPI.</blockquote>\n\nChoose a file type.",
+        "<b>زیرنویس یوتیوب</b>\n\nزیرنویس دستی یا خودکار را بگیر. متن کوتاه در کپشن فایل می‌آید. متن بلند را در پیام جداگانه بخوان و با لمس زمان‌ها به همان بخش ویدیو برو. اگر زبان انتخابی موجود نباشد، قبل از ترجمه از تو می‌پرسم.\n\n<blockquote>اول یوتیوب را بررسی می‌کنم. در صورت نیاز، فقط لینک عمومی و زبان به TranscribeYouTube یا FreeTranscriptAPI می‌رسد.</blockquote>\n\nقالب فایل را انتخاب کن.",
+        "<b>YouTube subtitles</b>\n\nDownload manual or automatic captions. Short transcripts fit in the file caption. Longer ones arrive as a separate message with tappable timestamps. If unavailable, you can choose translation separately.\n\n<blockquote>YouTube first. If needed, only the public link and language go to TranscribeYouTube or FreeTranscriptAPI.</blockquote>\n\nChoose a file type.",
       ),
       [
         ["srt", "vtt", "txt"].map((x) =>

@@ -89,14 +89,18 @@ export function generateCaptions(env, id, lang, prefs) {
 
 const stamp = (ms) =>
   clock(ms, true) + "," + String(ms % 1000).padStart(3, "0");
-export function* exportFiles(cues, fmt, limit = 4_000_000) {
+export function* exportFiles(cues, fmt, limit) {
+  for (const part of exportParts(cues, fmt, limit)) yield part.content;
+}
+export function* exportParts(cues, fmt, limit = 4_000_000) {
   if (!["srt", "txt", "vtt"].includes(fmt) || !cues.length)
     throw Error("SUB_FORMAT");
   const encoder = new TextEncoder();
   const header = fmt === "vtt" ? "WEBVTT\n\n" : "";
-  let data = [],
+  let first = 0,
+    data = [],
     size = header.length;
-  for (const cue of cues) {
+  for (const [index, cue] of cues.entries()) {
     const range = stamp(cue.start) + " --> " + stamp(cue.end);
     const line =
       (fmt === "txt"
@@ -107,12 +111,14 @@ export function* exportFiles(cues, fmt, limit = 4_000_000) {
     const bytes = encoder.encode(line).length + 16;
     if (bytes + header.length > limit) throw Error("SUB_FORMAT");
     if (size + bytes > limit) {
-      yield header + data.join("");
+      yield { content: header + data.join(""), cues: cues.slice(first, index) };
+      first = index;
       data = [];
       size = header.length;
     }
     data.push((fmt === "srt" ? data.length + 1 + "\n" : "") + line);
     size += bytes;
   }
-  if (data.length) yield header + data.join("");
+  if (data.length)
+    yield { content: header + data.join(""), cues: cues.slice(first) };
 }
