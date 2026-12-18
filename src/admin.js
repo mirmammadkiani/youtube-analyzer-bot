@@ -1,3 +1,4 @@
+import { reports } from "./reports.js";
 import { quotaSnapshot } from "./sources.js";
 import { b, esc, count, link } from "./telegram.js";
 import { getKeys, labels, rotation } from "./ai.js";
@@ -268,6 +269,7 @@ export async function manage(c, data, input = "") {
             p.model === key ? "primary" : undefined,
           ),
         ]),
+        [b("وضعیت مدل‌ها و کلیدها", "admHealth")],
         [b("آزمون همهٔ کلیدها", "admProbeAll", "primary")],
         [
           b("تست کلید بعدی", "admProbe"),
@@ -276,7 +278,9 @@ export async function manage(c, data, input = "") {
       ],
     );
   }
-  if (data === "admProbe" || data === "admProbeAll") {
+  if (
+    ["admProbe", "admProbeAll", "admProbeLite", "admCatalog"].includes(data)
+  ) {
     const existing = db.active(u.id);
     if (existing.length >= 3 || existing.some((x) => x.mode === "probe"))
       return show("یک تست یا چند درخواست دیگر در صف است. کمی بعد امتحان کن.");
@@ -287,7 +291,10 @@ export async function manage(c, data, input = "") {
         title: "تست مدل",
         mode: "probe",
         lang: "fa",
-        format: data === "admProbeAll" ? "all" : "txt",
+        format:
+          { admProbeAll: "all", admProbeLite: "lite", admCatalog: "catalog" }[
+            data
+          ] || "txt",
       },
       true,
     ).id;
@@ -427,27 +434,20 @@ export async function manage(c, data, input = "") {
       [[b("تازه‌سازی", "admCaptions"), b("صف", "admJobs")]],
     );
   }
-  if (data === "admStats") {
-    const since = Date.now() - 86400000;
-    const rows = q(
-      "SELECT mode,count(*) n,sum(tokens) tokens FROM jobs WHERE status='done' AND finished>? GROUP BY mode",
-      since,
-    );
-    const errors = q(
-      "SELECT result,count(*) n FROM jobs WHERE status='failed' AND finished>? GROUP BY result LIMIT 8",
-      since,
-    );
-    return show(
-      "<b>۲۴ ساعت اخیر</b>\n\n" +
-        (rows.map((r) => esc(r.mode) + "   ·   " + count(r.n)).join("\n") ||
-          "هنوز خروجی ثبت نشده.") +
-        "\n\nتوکن تحلیل‌های ثبت‌شده  " +
-        count(rows.reduce((s, r) => s + r.tokens, 0)) +
-        "\n\n<b>خطاها</b>\n" +
-        (errors.map((r) => esc(r.result) + "  ×  " + count(r.n)).join("\n") ||
-          "بدون خطا"),
-      [[b("تازه‌سازی", "admStats")]],
-    );
+  if (
+    action === "admNotify" &&
+    ["notifyJobs", "notifyAI", "monitor"].includes(x) &&
+    ["0", "1"].includes(y)
+  ) {
+    db.set("prefs", { ...p, [x]: y === "1" });
+    if (y === "0" && x !== "monitor")
+      db.q(
+        "UPDATE events SET pending=0 WHERE pending=1 AND category=?",
+        x === "notifyJobs" ? "job" : "ai",
+      );
+    return reports(c, "admStats:" + data.split(":")[3], show);
   }
+  if (["admStats", "admEvents", "admHealth"].includes(action))
+    return reports(c, data, show);
   return manage(c, "adm");
 }

@@ -134,14 +134,28 @@ async function generate(key, model, parts, limit, timeout, structured = false) {
 export async function runModel(env, order, parts, limit, options = {}) {
   const keys = getKeys(env);
   const first = choose(env);
+  const db = env.aiStore;
+  let previous;
   const invalid = new Set();
   const end = Date.now() + (options.budget || 72000);
   let failure = "NO_KEY";
   for (const model of order) {
+    const outage = paused(db, model);
+    if (outage) {
+      failure = outage;
+      previous ??= { model, slot: first + 1, reason: failure };
+      continue;
+    }
     for (let offset = 0; offset < keys.length; offset++) {
       const i = (first + offset) % keys.length;
       if (invalid.has(i)) continue;
       const key = keys[i];
+      const unavailable = paused(db, model, i + 1);
+      if (unavailable) {
+        failure = unavailable;
+        previous ??= { model, slot: i + 1, reason: failure };
+        continue;
+      }
       const remaining = end - Date.now();
       if (remaining < 900) throw Error(failure);
       const ms = Math.min(
@@ -154,11 +168,18 @@ export async function runModel(env, order, parts, limit, options = {}) {
             ? 27000
             : 35000,
       );
+      if (previous) db?.event({ ...previous, to: model, next: i + 1 });
       try {
-        return {
-          ...(await generate(key, model, parts, limit, ms, options.json)),
-          key: i + 1,
-        };
+        const answer = await generate(
+          key,
+          model,
+          parts,
+          limit,
+          ms,
+          options.json,
+        );
+        statusOf(db, model, i + 1, "OK");
+        return { ...answer, key: i + 1 };
       } catch (e) {
         failure = /^(HTTP_\d+|INVALID_KEY|NO_CONTENT|BLOCKED|TRUNCATED)$/.test(
           e.message,
@@ -166,11 +187,14 @@ export async function runModel(env, order, parts, limit, options = {}) {
           ? e.message
           : "TIMEOUT";
         if (failure === "BLOCKED") throw Error(failure);
+        previous = { model, slot: i + 1, reason: failure };
+        statusOf(db, model, i + 1, failure);
         if (["HTTP_401", "INVALID_KEY"].includes(failure)) invalid.add(i);
         else if (failure !== "HTTP_403") break;
       }
     }
   }
+  if (previous) db?.event(previous);
   throw Error(failure);
 }
 
@@ -306,10 +330,7 @@ export async function probeKeys(env, model, check) {
   const results = [];
   for (const [index, key] of getKeys(env).entries()) {
     check();
-    const label =
-      key.length >= 20 && /^[\w-]+$/.test(key)
-        ? "••••" + key.slice(-4)
-        : "••••";
+    const label = keyLabel(key);
     const start = Date.now();
     let status = "OK",
       tokens = 0;
@@ -319,7 +340,7 @@ export async function probeKeys(env, model, check) {
         model,
         [{ text: "Reply with exactly OK." }],
         512,
-        24000,
+        40000,
       );
       tokens = answer.tokens;
     } catch (e) {
@@ -329,6 +350,7 @@ export async function probeKeys(env, model, check) {
         ? e.message
         : "TIMEOUT";
     }
+    statusOf(env.aiStore, model, index + 1, status);
     results.push({
       number: index + 1,
       label,
@@ -336,6 +358,132 @@ export async function probeKeys(env, model, check) {
       tokens,
       ms: Date.now() - start,
     });
+  }
+  return results;
+}
+
+export function keyLabel(key) {
+  return key.length >= 20
+    ? "••••" + key.replace(/[^\w-]/g, "").slice(-4)
+    : "••••";
+}
+const scope = (model, n) => "health:" + model + ":" + (n || 0);
+function paused(db, model, n) {
+  if (!db) return;
+  for (const k of n ? [scope("*", n), scope(model, n)] : [scope(model)]) {
+    const row = db.get(k);
+    if (row?.until > Date.now()) return row.status;
+  }
+}
+function statusOf(db, model, n, status, metadata = false) {
+  if (!db) return;
+  const now = Date.now();
+  const slot = scope(model, n);
+  const record = { status, at: now, metadata };
+  if (!metadata) db.set("last:" + slot, record);
+  if (status === "OK") {
+    for (const k of [slot, scope("*", n), scope(model)]) {
+      const old = db.get(k);
+      // A catalog entry cannot confirm recovery of generation or quota.
+      if (old && (!metadata || old.metadata)) {
+        db.set(k, null);
+        db.event({ model, slot: n, reason: "RECOVERED", metadata });
+      }
+    }
+    return;
+  }
+  let k = slot,
+    minutes = 30;
+  if (["INVALID_KEY", "HTTP_401"].includes(status)) k = scope("*", n);
+  else if (["HTTP_404", "HTTP_403", "HTTP_410"].includes(status))
+    minutes = metadata ? 360 : 60;
+  else if (
+    !metadata &&
+    [
+      "HTTP_429",
+      "HTTP_500",
+      "HTTP_502",
+      "HTTP_503",
+      "HTTP_504",
+      "TIMEOUT",
+    ].includes(status)
+  ) {
+    k = scope(model);
+    minutes = status === "HTTP_429" ? 5 : 3;
+  } else return;
+  const current = db.get(k);
+  if (metadata && current && !current.metadata && current.until > now) return;
+  db.set(k, { ...record, until: now + minutes * 60000 });
+}
+export function health(db, model, n) {
+  const block = paused(db, model) || paused(db, model, n);
+  const last = db.get("last:" + scope(model, n));
+  const catalog = db.get("catalog:" + scope(model, n));
+  return { block, last, catalog };
+}
+
+// Check the published model metadata, never generate text on a timer.
+// One key/model pair per 30 minutes. Manual admin checks can refresh all pairs.
+export async function checkCatalog(env, all = false) {
+  const db = env.aiStore,
+    p = db.prefs();
+  if (
+    !all &&
+    (!p.monitor ||
+      (!p.analysis && !p.translation) ||
+      db.get("catalog:next") > Date.now())
+  )
+    return;
+  const keys = getKeys(env);
+  if (!keys.length) return [];
+  const order = [p.model, ...Object.keys(models).filter((m) => m !== p.model)];
+  const pairs = order.flatMap((model) => keys.map((_, i) => ({ model, i })));
+  if (!all) {
+    const cursor = (db.get("catalog:cursor") || 0) % pairs.length;
+    db.set("catalog:cursor", cursor + 1);
+    db.set("catalog:next", Date.now() + 1800000);
+    pairs.splice(0, pairs.length, pairs[cursor]);
+  }
+  const results = [];
+  for (const { model, i } of pairs) {
+    const n = i + 1,
+      key = scope(model, n);
+    let status;
+    try {
+      const r = await fetch(
+        "https://generativelanguage.googleapis.com/v1beta/models/" +
+          models[model],
+        {
+          headers: { "x-goog-api-key": keys[i] },
+          redirect: "manual",
+          signal: AbortSignal.timeout(6000),
+        },
+      );
+      const d = await r.json().catch(() => null);
+      status = r.ok
+        ? d?.name === "models/" + models[model] &&
+          d.supportedGenerationMethods?.includes("generateContent")
+          ? "OK"
+          : "UNKNOWN"
+        : d?.error?.details?.some?.((x) => x.reason === "API_KEY_INVALID")
+          ? "INVALID_KEY"
+          : "HTTP_" + r.status;
+    } catch {
+      status = "TIMEOUT";
+    }
+    const old = db.get("catalog:" + key);
+    db.set("catalog:" + key, { status, at: Date.now() });
+    if (
+      status === "OK" ||
+      ["HTTP_401", "HTTP_403", "HTTP_404", "HTTP_410", "INVALID_KEY"].includes(
+        status,
+      )
+    ) {
+      statusOf(db, model, n, status, true);
+      if (status !== "OK" && old?.status !== status)
+        db.event({ model, slot: n, reason: status, metadata: true });
+    }
+    results.push({ model, slot: n, status });
   }
   return results;
 }

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import worker, { Studio } from "./worker.js";
 import { parseLinks, watch } from "./src/youtube.js";
 import { normalize, exportFiles, subtitle } from "./src/subtitles.js";
-import { analyze, runModel } from "./src/ai.js";
+import { analyze, runModel, checkCatalog } from "./src/ai.js";
 import { renderArticle } from "./src/telegram.js";
 
 const id = "DHjqpvDnNGE";
@@ -210,6 +210,18 @@ async function app(t) {
       return Response.json(f.track);
     }
     if (u.hostname === "generativelanguage.googleapis.com") {
+      if (!opts.body) {
+        f.catalog ??= [];
+        f.catalog.push({
+          name: u.pathname.split("/").pop(),
+          redirect: opts.redirect,
+        });
+        if (f.missingModel) return new Response("", { status: 404 });
+        return Response.json({
+          name: "models/" + f.catalog.at(-1).name,
+          supportedGenerationMethods: ["generateContent"],
+        });
+      }
       const body = JSON.parse(opts.body);
       api.push({ url: raw, body, slot: opts.headers["x-goog-api-key"] });
       if (f.reject === api.at(-1).slot)
@@ -264,6 +276,7 @@ async function app(t) {
   f.drain = async () => {
     alarm = null;
     await room.alarm();
+    while (pending.length) await Promise.all(pending.splice(0));
   };
   return f;
 }
@@ -673,4 +686,90 @@ test("admin-only pinned tests report each key once without fallback or full cred
     /dummy-private-credential/,
   );
   assert.equal(f.store.get("ai:rotation"), null);
+});
+test("admin gets private activity and switch reasons without video, prompt or title", async (t) => {
+  const f = await app(t);
+  f.failPrimary = true;
+  await f.run({ text: real });
+  await f.run("an:" + id + ":ask");
+  await f.run({ text: "PRIVATE QUESTION" });
+  await f.drain();
+  const data = f.store.q("SELECT * FROM events ORDER BY id");
+  assert.equal(data.length, 2);
+  assert.equal(data[0].category, "ai");
+  const reports = f.calls.filter(
+    (c) => +c.chat_id === 1 && c.text?.includes("گزارش استودیو"),
+  );
+  assert.equal(reports.length, 1);
+  assert.match(reports[0].text, /HTTP_503/);
+  assert.match(reports[0].text, /پرسش/);
+  assert.match(reports[0].text, /&lt;User&gt;/);
+  assert.doesNotMatch(
+    JSON.stringify([data, reports]),
+    /PRIVATE QUESTION|DHjqpvDnNGE|JS |youtu|SECRET/,
+  );
+  await f.run("admStats:7", 1);
+  assert.match(f.last().text, /نرخ موفقیت/);
+  await f.run("admEvents:job:0", 1);
+  assert.match(f.last().text, /پرسش/);
+  await f.run("admEvents:ai:0", 1);
+  assert.match(f.last().text, /HTTP_503/);
+  await f.run("admNotify:notifyJobs:0:1", 2);
+  assert.ok(f.store.prefs().notifyJobs);
+  await f.run("admNotify:notifyJobs:0:1", 1);
+  assert.equal(f.store.prefs().notifyJobs, false);
+  await f.run("an:" + id + ":deep");
+  await f.drain();
+  assert.equal(f.api.length, 3);
+  assert.equal(
+    f.store.one("SELECT count(*) n FROM events WHERE pending=1").n,
+    0,
+  );
+});
+test("catalog monitor rotates without generation, avoids absent model and expires outages", async (t) => {
+  const f = await app(t);
+  const env = f.room.env;
+  f.missingModel = true;
+  await checkCatalog(env);
+  await checkCatalog(env);
+  assert.equal(f.catalog.length, 1);
+  assert.equal(f.catalog[0].redirect, "manual");
+  assert.equal(f.api.length, 0);
+  const result = await runModel(
+    env,
+    ["hydrogen", "lite"],
+    [{ text: "ok" }],
+    512,
+  );
+  assert.equal(result.model, "lite");
+  assert.equal(f.api.length, 1);
+  f.missingModel = false;
+  await checkCatalog(env, true);
+  assert.equal(f.catalog.length, 4);
+  assert.equal(
+    (await runModel(env, ["hydrogen", "lite"], [{ text: "ok" }], 512)).model,
+    "hydrogen",
+  );
+  await f.run("admHealth", 1);
+  assert.match(f.last().text, /وضعیت Gemini/);
+  await f.run("admNotify:monitor:0:1", 1);
+  f.store.set("catalog:next", 0);
+  await checkCatalog(env);
+  assert.equal(f.catalog.length, 4);
+});
+test("a rejected key is skipped on future requests and all-key Lite test is pinned", async (t) => {
+  const f = await app(t);
+  f.env.GEMINI_KEYS = ["first", "second"];
+  f.reject = "first";
+  for (let i = 0; i < 3; i++)
+    await runModel(f.room.env, ["flash", "lite"], [{ text: "ok" }], 128);
+  assert.deepEqual(
+    f.api.map((x) => x.slot),
+    ["first", "second", "second", "second"],
+  );
+  await f.run("admProbeLite", 1);
+  await f.drain();
+  assert.equal(f.api.length, 6);
+  assert.ok(f.api.slice(-2).every((x) => x.url.includes("flash-lite")));
+  assert.equal(f.store.prefs().model, "hydrogen");
 });

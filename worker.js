@@ -1,3 +1,5 @@
+import { flush } from "./src/reports.js";
+import { checkCatalog } from "./src/ai.js";
 import { Store } from "./src/store.js";
 import { Telegram, b, commands, esc, local } from "./src/telegram.js";
 import { route, permitted, failure, resultRows, modeName } from "./src/ui.js";
@@ -63,6 +65,10 @@ export class Studio {
     this.busy = false;
     ctx.blockConcurrencyWhile(async () => {
       await this.db.migrate(env);
+      if (!this.db.get("autoRoutingV1")) {
+        this.db.set("prefs", { ...this.db.prefs(), fallback: true });
+        this.db.set("autoRoutingV1", true);
+      }
       if (!this.db.user(this.admin)) this.db.grant(this.admin, "active");
     });
   }
@@ -106,6 +112,8 @@ export class Studio {
     if (path === "/ready") return db.get("imported") ? ok() : generic();
     if (path === "/maintenance") {
       db.prune();
+      await checkCatalog(this.env).catch(() => {});
+      await flush(this);
       if (!db.get("menu2")) await this.sync().catch(() => {});
       if (
         db.one("SELECT 1 FROM jobs WHERE status IN ('queued','running')") ||
@@ -198,6 +206,7 @@ export class Studio {
         this.broadcast(),
       ]);
     } finally {
+      this.ctx.waitUntil(flush(this));
       this.busy = false;
       if (
         db.one("SELECT 1 FROM jobs WHERE status IN ('queued','running')") ||
@@ -243,9 +252,30 @@ export class Studio {
         [[b(t("لغو", "Cancel"), "cancel:" + j.id, "danger")]],
       );
       const rows = resultRows({ ...j, lang: user.lang });
-      if (j.mode === "probe" && j.format === "all") {
+      if (j.mode === "probe" && j.format === "catalog") {
         if (j.uid !== this.admin) throw Error("OFF");
-        const model = db.prefs().model;
+        const checks = await checkCatalog(env, true);
+        check();
+        await tg.page(
+          this.admin,
+          "بررسی فهرست مدل‌ها انجام شد.\n" +
+            checks
+              .map(
+                (x) =>
+                  "کلید " +
+                  x.slot +
+                  "  ·  " +
+                  labels[x.model] +
+                  "  ·  " +
+                  x.status,
+              )
+              .join("\n"),
+          [[b("وضعیت مدل‌ها", "admHealth")]],
+        );
+        result = "CATALOG";
+      } else if (j.mode === "probe" && ["all", "lite"].includes(j.format)) {
+        if (j.uid !== this.admin) throw Error("OFF");
+        const model = j.format === "lite" ? "lite" : db.prefs().model;
         const checks = await probeKeys(env, model, check);
         check();
         const lines = checks.map(
@@ -267,7 +297,7 @@ export class Studio {
             labels[model] +
             "</b>\n\n" +
             (lines.join("\n\n") || "کلیدی ثبت نشده است.") +
-            "\n\nهر کلید فقط با مدل انتخاب‌شده بررسی شد. خطای 429 یعنی محدودیت درخواست.",
+            "\n\nهر کلید فقط با مدل بالای گزارش بررسی شد. خطای 429 یعنی محدودیت درخواست.",
           [[b("مدل و کلیدها", "admAI")]],
         );
         tokens = checks.reduce((sum, c) => sum + c.tokens, 0);

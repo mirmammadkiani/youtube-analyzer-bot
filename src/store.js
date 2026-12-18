@@ -6,6 +6,9 @@ const defaults = {
   translation: true,
   generation: true,
   fallback: true,
+  notifyJobs: true,
+  notifyAI: true,
+  monitor: true,
   model: "hydrogen",
   donation: "",
   daily: 12,
@@ -35,6 +38,18 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS queue ON jobs(status,id);
       CREATE INDEX IF NOT EXISTS activity ON jobs(uid,created);
+      CREATE TABLE IF NOT EXISTS events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, created INTEGER NOT NULL,
+        category TEXT NOT NULL, payload TEXT NOT NULL, pending INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS events_pending ON events(pending,id);
+      CREATE INDEX IF NOT EXISTS events_date ON events(created);
+      CREATE TRIGGER IF NOT EXISTS job_outcome AFTER UPDATE OF status ON jobs
+        WHEN NEW.mode!='probe' AND NEW.status IN ('done','cancelled','failed') AND OLD.status IN ('queued','running')
+        BEGIN
+          INSERT INTO events(created,category,payload,pending) VALUES(NEW.finished,'job',
+            json_object('uid',NEW.uid,'mode',NEW.mode,'status',NEW.status,'job',NEW.id),
+            coalesce(json_extract((SELECT value FROM settings WHERE key='prefs'),'$.notifyJobs'),1));
+        END;
       CREATE TABLE IF NOT EXISTS deferred (job INTEGER PRIMARY KEY,due INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS waiting ON deferred(due);
       CREATE TABLE IF NOT EXISTS documents (ref TEXT PRIMARY KEY, expires INTEGER NOT NULL, payload TEXT NOT NULL);
@@ -286,8 +301,17 @@ export class Store {
       id,
     );
   }
+  event(payload) {
+    this.q(
+      "INSERT INTO events(created,category,payload,pending) VALUES(?,'ai',?,?)",
+      Date.now(),
+      JSON.stringify(payload),
+      Number(this.prefs().notifyAI),
+    );
+  }
   prune() {
     const now = Date.now();
+    this.q("DELETE FROM events WHERE created<?", now - 7 * 86400000);
     this.q("DELETE FROM documents WHERE expires<=?", now);
     this.q(
       "DELETE FROM deferred WHERE job NOT IN (SELECT id FROM jobs WHERE status='queued')",
