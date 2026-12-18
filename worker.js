@@ -2,7 +2,7 @@ import { Store } from "./src/store.js";
 import { Telegram, b, commands, esc, local } from "./src/telegram.js";
 import { route, permitted, failure, resultRows, modeName } from "./src/ui.js";
 import { analyze, runModel, labels } from "./src/ai.js";
-import { exportFiles, subtitle } from "./src/subtitles.js";
+import { deliver } from "./src/delivery.js";
 
 const ok = () => new Response("OK");
 const generic = () => new Response("Unavailable", { status: 503 });
@@ -59,6 +59,7 @@ export class Studio {
     this.tg = new Telegram(env.TELEGRAM_TOKEN);
     this.db = new Store(ctx.storage.sql);
     this.admin = Number(env.ADMIN_ID);
+    this.uploads = new Map();
     this.busy = false;
     ctx.blockConcurrencyWhile(async () => {
       await this.db.migrate(env);
@@ -91,9 +92,13 @@ export class Studio {
     this.db.set("menu2", true);
   }
   async wake() {
-    const due = await this.ctx.storage.getAlarm();
-    if (!due || due > Date.now() + 1000)
-      await this.ctx.storage.setAlarm(Date.now() + 500);
+    const alarm = await this.ctx.storage.getAlarm();
+    const next = this.db.one("SELECT 1 FROM notices WHERE status='active'")
+      ? 0
+      : this.db.nextDue();
+    if (next === null) return;
+    const when = Math.max(next, Date.now() + 500);
+    if (!alarm || alarm > when) await this.ctx.storage.setAlarm(when);
   }
   async fetch(req) {
     const path = new URL(req.url).pathname;
@@ -260,59 +265,8 @@ export class Studio {
         );
         result = r.model;
         tokens = r.tokens;
-      } else if (j.mode === "sub" || j.mode === "translate") {
-        const output = await subtitle(
-          env,
-          j.video,
-          j.lang,
-          j.mode === "translate",
-          check,
-        );
-        check();
-        const kind = output.translated
-          ? t("ترجمه با Gemini", "Gemini translation")
-          : output.auto
-            ? t("خودکار یوتیوب", "YouTube auto captions")
-            : t("زیرنویس یوتیوب", "YouTube captions");
-        const label = j.lang === "fa" ? "فارسی" : "English";
-        const caption =
-          j.title +
-          "\n" +
-          label +
-          "  ·  " +
-          kind +
-          "  ·  " +
-          j.format.toUpperCase();
-        const chunks = [...exportFiles(output.lines, j.format)];
-        for (const [i, chunk] of chunks.entries()) {
-          check();
-          const suffix = chunks.length > 1 ? "." + (i + 1) : "";
-          const filename =
-            [
-              j.video,
-              j.lang,
-              output.translated
-                ? "translated"
-                : output.auto
-                  ? "auto"
-                  : "youtube",
-            ].join(".") +
-            suffix +
-            "." +
-            j.format;
-          await tg.file(
-            j.uid,
-            filename,
-            chunk,
-            caption + (suffix ? "  ·  " + (i + 1) + "/" + chunks.length : ""),
-            i === chunks.length - 1 ? rows : [],
-          );
-        }
-        result = output.translated
-          ? "translation"
-          : output.auto
-            ? "auto"
-            : "youtube";
+      } else if (["sub", "translate", "generate"].includes(j.mode)) {
+        result = await deliver(this, j, user, check, rows);
       } else {
         const r = await analyze(
           env,
@@ -332,6 +286,42 @@ export class Studio {
     } catch (e) {
       const code = /^[A-Z0-9_]{1,30}$/.test(e.message) ? e.message : "ERROR";
       if (code === "CANCELLED") return;
+      if (
+        code === "SUB_LIMIT" &&
+        Number.isFinite(e.until) &&
+        Date.now() - j.created < 2 * 86400000
+      ) {
+        const due = db.wait(j, e.until);
+        if (!due) return;
+        const text =
+          t(
+            "سهمیه رایگان فعلاً پر است. تلاش بعدی به وقت تهران ",
+            "Free quota reached. Next attempt, Tehran time: ",
+          ) +
+          new Date(due).toLocaleString(user.lang === "fa" ? "fa-IR" : "en-GB", {
+            timeZone: "Asia/Tehran",
+            day: "numeric",
+            month: "short",
+            hour: "2-digit",
+            minute: "2-digit",
+          });
+        const controls = [
+          [b(t("لغو درخواست", "Cancel"), "cancel:" + j.id, "danger")],
+        ];
+        if (j.mode === "sub" && permitted(db.prefs(), "generate"))
+          controls.unshift([
+            b(
+              t("ساخت جداگانه با Gemini", "Generate separately with Gemini"),
+              "offer:" + j.video + ":" + j.lang + ":" + j.format,
+            ),
+          ]);
+        const mid = db.one(
+          "SELECT progress FROM jobs WHERE id=?",
+          j.id,
+        )?.progress;
+        await tg.page(j.uid, text, controls, mid || undefined).catch(() => {});
+        return;
+      }
       db.finish(j.id, "failed", code);
       const rows = [];
       if (code === "LANGUAGE" && db.prefs().translation) {
@@ -345,6 +335,23 @@ export class Studio {
           ),
         ]);
       }
+      if (
+        ["sub", "translate"].includes(j.mode) &&
+        [
+          "SUB_SERVICE",
+          "SUB_LIMIT",
+          "NO_TRACK",
+          "LANGUAGE",
+          "SUB_FORMAT",
+        ].includes(code) &&
+        permitted(db.prefs(), "generate")
+      )
+        rows.push([
+          b(
+            t("ساخت زیرنویس با Gemini", "Generate with Gemini"),
+            "offer:" + j.video + ":" + j.lang + ":" + j.format,
+          ),
+        ]);
       if (j.video)
         rows.push([b(t("بازگشت به ویدیو", "Video menu"), "v:" + j.video)]);
       rows.push([b(t("خانه", "Home"), "home")]);

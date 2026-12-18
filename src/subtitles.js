@@ -1,27 +1,6 @@
 import { clock, cached } from "./youtube.js";
-import { translateLines } from "./ai.js";
-
-const root = "https://api.freetranscriptapi.com/v1/";
-async function read(env, path, id, lang) {
-  const params = new URLSearchParams({ video_url: id });
-  if (lang) params.set("lang", lang);
-  const options = { redirect: "manual", signal: AbortSignal.timeout(17000) };
-  if (env.TRANSCRIPT_KEY) options.headers = { Authorization: "Bearer " + env.TRANSCRIPT_KEY };
-  const r = await fetch(root + path + "?" + params, options);
-  if (r.status === 429) throw Error("SUB_LIMIT");
-  if (r.status === 404) throw Error("NO_TRACK");
-  if (!r.ok) throw Error("SUB_SERVICE");
-  return r.json();
-}
-
-export async function languages(env, id) {
-  return cached(env, "v2:languages:" + id, async () => {
-    const { languages = [] } = await read(env, "languages", id);
-    return languages
-      .filter((t) => /^[\w-]{1,16}$/.test(t.code))
-      .map((t) => ({ code: t.code, auto: t.auto_generated === true }));
-  });
-}
+import { translateLines, speechCaptions } from "./ai.js";
+import { DAY, fetchCaptions } from "./sources.js";
 
 export function normalize(lines) {
   if (!Array.isArray(lines)) throw Error("NO_TRACK");
@@ -56,66 +35,56 @@ export function normalize(lines) {
   return cues;
 }
 
-export async function native(env, id, lang) {
-  return cached(
-    env,
-    "v2:native:" + id + ":" + lang,
-    async () => {
-      const d = await read(env, "transcript", id, lang);
-      const code = String(d.language || "").toLowerCase();
-      if (!/^[a-z]{2,3}(-[\w-]+)?$/.test(code)) throw Error("SUB_FORMAT");
-      return { lang: code, lines: normalize(d.transcript) };
-    },
-    604800,
-  );
-}
-
-function base(lang) {
-  return lang.split("-")[0].toLowerCase();
-}
-
-export async function subtitle(
-  env,
-  id,
-  lang,
-  translate,
-  check = async () => {},
-) {
-  let source;
-  const tracks = await languages(env, id).catch(() => []);
-  const exact = tracks.filter((t) => base(t.code) === lang);
-  const target = exact.find((t) => !t.auto) || exact[0];
-  const desired = target?.code || lang;
-  source = await native(env, id, desired);
-  await check();
-  if (base(source.lang) === lang) {
-    return {
-      ...source,
-      auto: exact.length > 0 && exact.every((t) => t.auto),
-      translated: false,
-    };
+export async function subtitle(env, id, lang, translate, check = () => {}, db) {
+  const translationKey = "v3:translated:" + id + ":" + lang;
+  if (translate) {
+    const old = await env.BOT_KV.get(translationKey, "json").catch(() => null);
+    if (old?.lines) return old;
   }
+  const source = await fetchCaptions(env, id, lang, normalize, db);
+  check();
+  if (source.lang === lang) return { ...source, translated: false };
   if (!translate) throw Error("LANGUAGE");
-  const lines = await cached(
-    env,
-    "v2:translation:" + id + ":" + source.lang + ":" + lang,
-    async () => {
-      const output = [];
-      for (let i = 0; i < source.lines.length; i += 65) {
-        await check();
-        const batch = source.lines.slice(i, i + 65);
-        const translated = await translateLines(
+  const output = [];
+  for (let i = 0; i < source.lines.length; i += 65) {
+    check();
+    const batch = source.lines.slice(i, i + 65);
+    const translated = await cached(
+      env,
+      translationKey +
+        ":" +
+        source.lang +
+        ":" +
+        i +
+        ":" +
+        batch[0].start +
+        ":" +
+        batch.length,
+      () =>
+        translateLines(
           env,
           batch.map((c) => c.text),
           lang,
-        );
-        output.push(...batch.map((c, j) => ({ ...c, text: translated[j] })));
-      }
-      return output;
-    },
-    604800,
+        ),
+      DAY,
+    );
+    output.push(...batch.map((c, j) => ({ ...c, text: translated[j] })));
+  }
+  const value = { lang, from: source.lang, lines: output, translated: true };
+  if (JSON.stringify(value).length < 4000000)
+    await env.BOT_KV.put(translationKey, JSON.stringify(value), {
+      expirationTtl: 90 * DAY,
+    }).catch(() => {});
+  return value;
+}
+
+export function generateCaptions(env, id, lang, prefs) {
+  return cached(
+    env,
+    "v3:speech:" + id + ":" + lang,
+    () => speechCaptions(env, id, lang, prefs),
+    90 * DAY,
   );
-  return { lang, from: source.lang, lines, translated: true };
 }
 
 const stamp = (ms) =>

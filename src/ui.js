@@ -7,6 +7,14 @@ export function failure(code, lang) {
   const t = local(lang);
   return (
     {
+      NO_SPEECH: t(
+        "گفتار کافی برای ساخت زیرنویس پیدا نشد.",
+        "No transcribable speech found.",
+      ),
+      TRUNCATED: t(
+        "پاسخ مدل ناقص بود. ویدیوی کوتاه‌تری را امتحان کن.",
+        "The model stopped early. Try a shorter video.",
+      ),
       BUSY: t(
         "صف پر است. بعد از پایان یکی از درخواست‌ها دوباره امتحان کن.",
         "Queue full. Try again after a request finishes.",
@@ -68,6 +76,7 @@ export function modeName(mode, lang) {
     ask: t("پرسش", "Question"),
     sub: t("زیرنویس", "Subtitles"),
     translate: t("ترجمه زیرنویس", "Subtitle translation"),
+    generate: t("زیرنویس تولیدی", "AI subtitles"),
     probe: "Gemini",
   }[mode];
 }
@@ -83,6 +92,7 @@ export function resultRows(j) {
 export function permitted(p, mode) {
   if (mode === "probe") return true;
   if (mode === "sub") return p.subtitles;
+  if (mode === "generate") return p.analysis && p.subtitles && p.generation;
   if (mode === "translate") return p.subtitles && p.translation;
   return p.analysis;
 }
@@ -306,7 +316,12 @@ export async function route(c, update) {
       [
         ...active.map((j) => [
           b(
-            "×  " + modeName(j.mode, u.lang) + " · " + j.title.slice(0, 26),
+            "×  " +
+              (j.result === "SUB_LIMIT"
+                ? t("منتظر سهمیه", "Quota wait")
+                : modeName(j.mode, u.lang)) +
+              " · " +
+              j.title.slice(0, 26),
             "cancel:" + j.id,
             "danger",
           ),
@@ -394,8 +409,8 @@ export async function route(c, update) {
     ];
     return page(
       t(
-        "<b>زیرنویس یوتیوب</b>\n\nنسخه دستی یا خودکار یوتیوب را دریافت کن. اگر زبان انتخابی موجود نباشد، قبل از ترجمه از تو می‌پرسم.\n\n<blockquote>فقط شناسه عمومی ویدیو و زبان برای FreeTranscriptAPI فرستاده می‌شود.</blockquote>\n\nقالب فایل را انتخاب کن.",
-        "<b>YouTube subtitles</b>\n\nDownload a creator or auto-generated track. If unavailable, you can choose translation separately.\n\n<blockquote>Only the public video ID and language go to FreeTranscriptAPI.</blockquote>\n\nChoose a file type.",
+        "<b>زیرنویس یوتیوب</b>\n\nنسخه دستی یا خودکار یوتیوب را دریافت کن. اگر زبان انتخابی موجود نباشد، قبل از ترجمه از تو می‌پرسم.\n\n<blockquote>اول یوتیوب را بررسی می‌کنم. در صورت نیاز، فقط لینک عمومی و زبان به TranscribeYouTube یا FreeTranscriptAPI می‌رسد.</blockquote>\n\nقالب فایل را انتخاب کن.",
+        "<b>YouTube subtitles</b>\n\nDownload a creator or auto-generated track. If unavailable, you can choose translation separately.\n\n<blockquote>YouTube first. If needed, only the public link and language go to TranscribeYouTube or FreeTranscriptAPI.</blockquote>\n\nChoose a file type.",
       ),
       [
         ["srt", "vtt", "txt"].map((x) =>
@@ -408,6 +423,36 @@ export async function route(c, update) {
         row("fa", "فارسی"),
         row("en", "English"),
         [b(t("‹ ویدیو", "‹ Video"), "v:" + id), ...home],
+      ],
+    );
+  }
+  if (
+    ["offer", "generate"].includes(type) &&
+    valid(id) &&
+    ["fa", "en"].includes(opt) &&
+    ["srt", "vtt", "txt"].includes(arg)
+  ) {
+    if (!permitted(settings, "generate"))
+      return page(failure("OFF", u.lang), [home]);
+    if (type === "generate") return queue(id, "generate", opt, arg);
+    return page(
+      t(
+        "<b>ساخت زیرنویس با Gemini</b>\n\nمدل از صدای ویدیو فایل تازه‌ای می‌سازد. متن و زمان‌بندی ممکن است خطا داشته باشند. این کار یک درخواست هوش مصنوعی مصرف می‌کند و درخواست قبلی را لغو نمی‌کند.",
+        "<b>Generate with Gemini</b>\n\nThis creates a new file from audio. Words and timing can be inaccurate. It uses one AI request and does not cancel earlier jobs.",
+      ),
+      [
+        [
+          b(
+            t("ساخت فایل", "Generate") +
+              " · " +
+              opt.toUpperCase() +
+              " · " +
+              arg.toUpperCase(),
+            "generate:" + id + ":" + opt + ":" + arg,
+            "primary",
+          ),
+        ],
+        [b(t("برگشت", "Back"), "sub:" + id + ":" + arg), ...home],
       ],
     );
   }

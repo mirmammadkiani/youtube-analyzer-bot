@@ -1,3 +1,4 @@
+import { quotaSnapshot } from "./sources.js";
 import { b, esc, count, link } from "./telegram.js";
 import { getKeys, labels } from "./ai.js";
 const back = [b("⌂  مدیریت", "adm"), b("خانه", "home")];
@@ -7,6 +8,7 @@ const flags = {
   analysis: "تحلیل و پرسش",
   subtitles: "دانلود زیرنویس",
   translation: "ترجمه با هوش مصنوعی",
+  generation: "ساخت زیرنویس با Gemini",
   fallback: "مدل پشتیبان",
 };
 const num = (s) => {
@@ -118,6 +120,7 @@ export async function manage(c, data, input = "") {
           b("درخواست‌ها", "admPeople:pending"),
         ],
         [b("تنظیمات", "admSettings"), b("مدل و کلیدها", "admAI")],
+        [b("سهمیه و کش زیرنویس", "admCaptions")],
         [b("صف پردازش", "admJobs"), b("گزارش عملکرد", "admStats")],
         [b("پیام همگانی", "admNews"), b("حمایت مالی", "admDonate")],
         [b("به‌روزرسانی منوی تلگرام", "admSync")],
@@ -323,7 +326,7 @@ export async function manage(c, data, input = "") {
     );
   if (["admJobs", "admKill"].includes(action)) {
     const list = q(
-      "SELECT id,mode,status FROM jobs WHERE status IN ('queued','running') ORDER BY id LIMIT 12",
+      "SELECT id,mode,status,result FROM jobs WHERE status IN ('queued','running') ORDER BY id LIMIT 12",
     );
     return show(
       "<b>صف پردازش</b>\n" +
@@ -331,13 +334,78 @@ export async function manage(c, data, input = "") {
       [
         ...list.map((j) => [
           b(
-            "لغو  ·  " + j.id + "  ·  " + j.mode + "  ·  " + j.status,
+            "لغو  ·  " +
+              j.id +
+              "  ·  " +
+              j.mode +
+              "  ·  " +
+              (j.result === "SUB_LIMIT" && j.status === "queued"
+                ? "منتظر سهمیه"
+                : j.status),
             "admKill:" + j.id,
             "danger",
           ),
         ]),
         [b("تازه‌سازی", "admJobs")],
       ],
+    );
+  }
+  if (data === "admCaptions") {
+    const time = (ms) =>
+      new Date(ms).toLocaleString("fa-IR", {
+        timeZone: "Asia/Tehran",
+        day: "numeric",
+        month: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+    const stats = quotaSnapshot(db).map((r) => {
+      const title = {
+        youtube: "YouTube",
+        free: "FreeTranscriptAPI",
+        transcribe: "TranscribeYouTube",
+      }[r.name];
+      const waiting =
+        r.until > Date.now() ? "\nتلاش بعدی  " + time(r.until) : "";
+      const limit =
+        r.reset * 1000 > Date.now() && r.remaining !== undefined
+          ? "\nباقی‌مانده در آخرین پاسخ  " +
+            count(r.remaining) +
+            " از " +
+            count(r.limit || 20) +
+            " · بازنشانی " +
+            time(r.reset * 1000)
+          : "";
+      return (
+        "<b>" +
+        title +
+        "</b>\nبررسی  " +
+        count(r.calls) +
+        "   ·   دریافت  " +
+        count(r.hits) +
+        limit +
+        waiting
+      );
+    });
+    const files = one(
+      "SELECT count(*) n FROM documents WHERE expires>?",
+      Date.now(),
+    ).n;
+    const reused = one(
+      "SELECT count(*) n FROM jobs WHERE result='file_id' AND finished>?",
+      Date.now() - 86400000,
+    ).n;
+    return show(
+      "<b>زیرنویس · امروز به وقت UTC</b>\n\n" +
+        stats.join("\n\n") +
+        "\n\nفایل آماده  " +
+        count(files) +
+        "  ·  منتظر سهمیه  " +
+        count(db.pending()) +
+        "\nارسال مجدد در ۲۴ ساعت  " +
+        count(reused) +
+        "\n\nسقف اعلامی TranscribeYouTube در دقیقه ۵، در ساعت ۳۰ و در روز ۱۰۰ درخواست است. FreeTranscriptAPI در ساعت ۲۰ درخواست دارد. سهمیه به IP خروجی بستگی دارد. زمان‌ها به وقت تهران هستند.",
+      [[b("تازه‌سازی", "admCaptions"), b("صف", "admJobs")]],
     );
   }
   if (data === "admStats") {

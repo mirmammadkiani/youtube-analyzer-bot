@@ -103,7 +103,24 @@ export async function collection(item) {
   return [...ids];
 }
 
-export async function cached(env, key, load, ttl = 86400) {
+// Each Durable Object has its own request group. Never share promises across Worker contexts.
+const groups = new WeakMap();
+export function shared(env, key, operation) {
+  let group = groups.get(env);
+  if (!group) groups.set(env, (group = new Map()));
+  if (!group.has(key))
+    group.set(
+      key,
+      Promise.resolve()
+        .then(operation)
+        .finally(() => group.delete(key)),
+    );
+  return group.get(key);
+}
+export function cached(env, key, load, ttl = 86400) {
+  return shared(env, "cache:" + key, () => readThrough(env, key, load, ttl));
+}
+async function readThrough(env, key, load, ttl) {
   const old = await env.BOT_KV.get(key, "json").catch(() => null);
   if (old) return old;
   const value = await load();

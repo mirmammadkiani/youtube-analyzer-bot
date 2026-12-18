@@ -4,6 +4,7 @@ const defaults = {
   analysis: true,
   subtitles: true,
   translation: true,
+  generation: true,
   fallback: true,
   model: "hydrogen",
   donation: "",
@@ -34,6 +35,10 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS queue ON jobs(status,id);
       CREATE INDEX IF NOT EXISTS activity ON jobs(uid,created);
+      CREATE TABLE IF NOT EXISTS deferred (job INTEGER PRIMARY KEY,due INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS waiting ON deferred(due);
+      CREATE TABLE IF NOT EXISTS documents (ref TEXT PRIMARY KEY, expires INTEGER NOT NULL, payload TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS file_expiry ON documents(expires);
       CREATE TABLE IF NOT EXISTS notices (id INTEGER PRIMARY KEY AUTOINCREMENT,body TEXT,status TEXT,after_id INTEGER DEFAULT 0,
         ok INTEGER DEFAULT 0,failed INTEGER DEFAULT 0,created INTEGER);
     `);
@@ -219,13 +224,54 @@ export class Store {
       Date.now(),
     );
   }
+  readFile(key) {
+    const row = this.one(
+      "SELECT payload FROM documents WHERE ref=? AND expires>?",
+      key,
+      Date.now(),
+    );
+    return row ? JSON.parse(row.payload) : null;
+  }
+  writeFile(key, data) {
+    this.q(
+      "INSERT OR REPLACE INTO documents VALUES (?,?,?)",
+      key,
+      Date.now() + 90 * 86400000,
+      JSON.stringify(data),
+    );
+  }
+  dropFile(key) {
+    this.q("DELETE FROM documents WHERE ref=?", key);
+  }
+  wait(job, until) {
+    const due = Math.max(Date.now() + 30000, until);
+    const changed = this.one(
+      "UPDATE jobs SET status='queued',result='SUB_LIMIT',tries=0 WHERE id=? AND status='running' RETURNING id",
+      job.id,
+    );
+    if (!changed) return;
+    this.q("INSERT OR REPLACE INTO deferred VALUES (?,?)", job.id, due);
+    return due;
+  }
+  nextDue() {
+    return this.one(
+      "SELECT min(coalesce(d.due,0)) due FROM jobs j LEFT JOIN deferred d ON d.job=j.id WHERE j.status IN ('queued','running')",
+    ).due;
+  }
+  pending() {
+    return this.one(
+      "SELECT count(*) n FROM deferred JOIN jobs ON deferred.job=jobs.id WHERE status='queued'",
+    ).n;
+  }
   claim() {
     const next = this.one(
-      "SELECT * FROM jobs WHERE status='queued' AND uid NOT IN (SELECT uid FROM jobs WHERE status='running') ORDER BY id LIMIT 1",
+      "SELECT * FROM jobs WHERE status='queued' AND id NOT IN (SELECT job FROM deferred WHERE due>?) AND uid NOT IN (SELECT uid FROM jobs WHERE status='running') ORDER BY id LIMIT 1",
+      Date.now(),
     );
     if (!next) return;
+    this.q("DELETE FROM deferred WHERE job=?", next.id);
     return this.one(
-      "UPDATE jobs SET status='running',started=?,tries=tries+1 WHERE id=? RETURNING *",
+      "UPDATE jobs SET status='running',result='',started=?,tries=tries+1 WHERE id=? RETURNING *",
       Date.now(),
       next.id,
     );
@@ -242,6 +288,10 @@ export class Store {
   }
   prune() {
     const now = Date.now();
+    this.q("DELETE FROM documents WHERE expires<=?", now);
+    this.q(
+      "DELETE FROM deferred WHERE job NOT IN (SELECT id FROM jobs WHERE status='queued')",
+    );
     this.q("DELETE FROM received WHERE created<?", now - 86400000);
     this.q(
       "DELETE FROM jobs WHERE finished>0 AND finished<?",

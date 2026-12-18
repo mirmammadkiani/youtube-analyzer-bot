@@ -137,6 +137,14 @@ export class Telegram {
     }
     return this.call("sendMessage", payload);
   }
+  async resend(chat, id, caption, rows = []) {
+    return this.call("sendDocument", {
+      chat_id: chat,
+      document: id,
+      caption,
+      reply_markup: keyboard(rows),
+    });
+  }
   async file(chat, name, content, caption, rows = []) {
     const form = new FormData();
     form.set("chat_id", String(chat));
