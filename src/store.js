@@ -26,6 +26,9 @@ export class Store {
         created INTEGER DEFAULT 0, seen INTEGER DEFAULT 0, starts INTEGER DEFAULT 0, prior INTEGER DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS membership ON users(status,seen);
+      CREATE TABLE IF NOT EXISTS folders(id INTEGER PRIMARY KEY AUTOINCREMENT,uid INTEGER,name TEXT,UNIQUE(uid,name));
+      CREATE TABLE IF NOT EXISTS filing(uid INTEGER,video TEXT,folder INTEGER,PRIMARY KEY(uid,video));
+      CREATE INDEX IF NOT EXISTS folder_items ON filing(folder);
       CREATE TABLE IF NOT EXISTS shelf (
         uid INTEGER,video TEXT,title TEXT,updated INTEGER,saved INTEGER DEFAULT 0,PRIMARY KEY(uid,video)
       );
@@ -43,6 +46,15 @@ export class Store {
       CREATE TRIGGER IF NOT EXISTS group_job_cleanup AFTER DELETE ON jobs BEGIN DELETE FROM group_requests WHERE job=OLD.id; END;
       CREATE INDEX IF NOT EXISTS queue ON jobs(status,id);
       CREATE INDEX IF NOT EXISTS activity ON jobs(uid,created);
+      CREATE TABLE IF NOT EXISTS articles(job INTEGER PRIMARY KEY,model TEXT,body TEXT);
+      CREATE TABLE IF NOT EXISTS ratings(job INTEGER PRIMARY KEY,positive INTEGER);
+      CREATE TRIGGER IF NOT EXISTS forget_article AFTER DELETE ON jobs BEGIN
+        DELETE FROM articles WHERE job=OLD.id;
+        DELETE FROM ratings WHERE job=OLD.id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS unfile AFTER UPDATE OF saved ON shelf WHEN NEW.saved=0 BEGIN
+        DELETE FROM filing WHERE uid=NEW.uid AND video=NEW.video;
+      END;
       CREATE TABLE IF NOT EXISTS events (
         id INTEGER PRIMARY KEY AUTOINCREMENT, created INTEGER NOT NULL,
         category TEXT NOT NULL, payload TEXT NOT NULL, pending INTEGER NOT NULL);
@@ -208,7 +220,7 @@ export class Store {
     const tz = 12600000;
     const from = Math.floor((Date.now() + tz) / 86400000) * 86400000 - tz;
     return this.one(
-      "SELECT count(*) n FROM jobs WHERE uid=? AND created>=? AND status IN ('done','running','queued') AND mode!='sub'",
+      "SELECT count(*) n FROM jobs WHERE uid=? AND created>=? AND status IN ('done','running','queued') AND mode NOT IN ('sub','study','probe')",
       id,
       from,
     ).n;
@@ -218,6 +230,16 @@ export class Store {
       "SELECT * FROM jobs WHERE uid=? AND status IN ('running','queued') ORDER BY id",
       uid,
     );
+  }
+  estimate(mode) {
+    const recent = this.q(
+      "SELECT finished-started ms FROM jobs WHERE mode=? AND status='done' AND started>0 AND finished>started AND result!='file_id' AND result NOT LIKE '%_cache' ORDER BY id DESC LIMIT 25",
+      mode,
+    )
+      .map((x) => x.ms)
+      .sort((a, b) => a - b);
+    if (recent.length < 5) return 0;
+    return Math.ceil(recent[Math.floor(recent.length / 2)] / 1000);
   }
   enqueue(u, job, admin) {
     const tasks = this.active(u.id);
@@ -237,7 +259,11 @@ export class Store {
       this.one("SELECT count(*) n FROM jobs WHERE status='queued'").n >= 100
     )
       throw Error("BUSY");
-    if (!admin && job.mode !== "sub" && this.day(u.id) >= this.prefs().daily)
+    if (
+      !admin &&
+      !["sub", "study"].includes(job.mode) &&
+      this.day(u.id) >= this.prefs().daily
+    )
       throw Error("LIMIT");
     return this.one(
       "INSERT INTO jobs(uid,video,title,mode,lang,format,question,created) VALUES(?,?,?,?,?,?,?,?) RETURNING *",
@@ -307,10 +333,12 @@ export class Store {
       Date.now() + delay,
     );
   }
-  wait(job, until) {
+  wait(job, until, service = false) {
     const due = Math.max(Date.now() + 30000, until);
     const changed = this.one(
-      "UPDATE jobs SET status='queued',result='SUB_LIMIT',tries=0 WHERE id=? AND status='running' RETURNING id",
+      "UPDATE jobs SET status='queued',result=?,tries=? WHERE id=? AND status='running' RETURNING id",
+      service ? "SUB_RETRY" : "SUB_LIMIT",
+      service ? job.tries : 0,
       job.id,
     );
     if (!changed) return;

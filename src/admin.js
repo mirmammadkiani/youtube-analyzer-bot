@@ -254,11 +254,11 @@ export async function manage(c, data, input = "") {
   if (data === "admAI") {
     const state = rotation(env);
     const stats = state.counts.length
-      ? "\nانتخاب نوبتی امروز به وقت تهران\n" +
+      ? "\nانتخاب امروز به وقت تهران\n" +
         state.counts
           .map((n, i) => "کلید " + count(i + 1) + "  ·  " + count(n))
           .join("\n") +
-        "\nنوبت بعدی  " +
+          "\nنوبت پایه پیش از بررسی عملکرد  " +
         count(state.next + 1)
       : "";
     return show(
@@ -455,7 +455,7 @@ export async function manage(c, data, input = "") {
       );
     return reports(c, "admStats:" + data.split(":")[3], show);
   }
-  if (["admStats", "admEvents", "admHealth"].includes(action))
+  if (["admStats", "admEvents", "admHealth", "admSpeed"].includes(action))
     return reports(c, data, show);
   return manage(c, "adm");
 }

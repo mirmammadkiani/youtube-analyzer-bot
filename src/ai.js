@@ -56,10 +56,49 @@ export function rotation(env) {
     ),
   };
 }
-function choose(env) {
+// Observe real requests only. Keep at most 30 recent outcomes per key/model.
+export function performanceOf(db, model, number) {
+  const since = Date.now() - 7 * 86400000;
+  const samples = (db?.get("samples:" + model + ":" + number) || []).filter(
+    (s) => s.at >= since,
+  );
+  const success = samples.filter((s) => s.ok);
+  return {
+    samples,
+    n: samples.length,
+    ok: success.length,
+    ms: success.length
+      ? success.reduce((sum, s) => sum + s.ms, 0) / success.length
+      : null,
+  };
+}
+function recordAttempt(db, model, number, start, ok) {
+  if (!db) return;
+  const { samples } = performanceOf(db, model, number);
+  samples.push({ at: Date.now(), ms: Math.max(0, Date.now() - start), ok });
+  db.set("samples:" + model + ":" + number, samples.slice(-30));
+}
+function choose(env, model) {
   const state = rotation(env);
-  const slot = state.next;
+  let slot = state.next;
   if (!state.counts.length) throw Error("NO_KEY");
+  // Keep the normal rotation while learning. Reserve every fourth turn for
+  // exploration, so a key recovering from a slowdown can rejoin the pool.
+  const turns = state.counts.reduce((sum, n) => sum + n, 0);
+  if (env.aiStore && state.counts.length > 1) {
+    const stats = state.counts.map((_, i) =>
+      performanceOf(env.aiStore, model, i + 1),
+    );
+    if (stats.every((s) => s.n >= 5)) {
+      if (turns % 4 === 3) slot = Math.floor(turns / 4) % stats.length;
+      else {
+        const score = (s) =>
+          (s.ok + 1) / (s.n + 2) / (1 + (s.ms ?? 150000) / 60000);
+        for (let i = 0; i < stats.length; i++)
+          if (score(stats[i]) > score(stats[slot]) * 1.1) slot = i;
+      }
+    }
+  }
   state.counts[slot]++;
   state.next = (slot + 1) % state.counts.length;
   if (env.aiStore) env.aiStore.set("ai:rotation", state);
@@ -67,7 +106,15 @@ function choose(env) {
   return slot;
 }
 
-async function generate(key, model, parts, limit, timeout, structured = false, cancel) {
+async function generate(
+  key,
+  model,
+  parts,
+  limit,
+  timeout,
+  structured = false,
+  cancel,
+) {
   const stream = model === "hydrogen";
   const route = stream ? "streamGenerateContent?alt=sse" : "generateContent";
   const config = {
@@ -90,9 +137,10 @@ async function generate(key, model, parts, limit, timeout, structured = false, c
     {
       method: "POST",
       redirect: "manual",
-      signal: cancel && AbortSignal.any
-        ? AbortSignal.any([cancel, AbortSignal.timeout(timeout)])
-        : AbortSignal.timeout(timeout),
+      signal:
+        cancel && AbortSignal.any
+          ? AbortSignal.any([cancel, AbortSignal.timeout(timeout)])
+          : AbortSignal.timeout(timeout),
       headers: { "x-goog-api-key": key, "content-type": "application/json" },
       body: JSON.stringify({
         contents: [{ role: "user", parts }],
@@ -133,8 +181,13 @@ async function generate(key, model, parts, limit, timeout, structured = false, c
   if (!text.trim() || text.includes("VIDEO_UNAVAILABLE") || (stream && !stop))
     throw Error("NO_CONTENT");
   const frame = frames.at(-1);
-  return { text: text.trim(), model, tokens, videoTokens,
-    version: frame?.modelVersion, finish: stop,
+  return {
+    text: text.trim(),
+    model,
+    tokens,
+    videoTokens,
+    version: frame?.modelVersion,
+    finish: stop,
     input: frame?.usageMetadata?.promptTokenCount,
     output: frame?.usageMetadata?.candidatesTokenCount,
     thoughts: frame?.usageMetadata?.thoughtsTokenCount,
@@ -143,11 +196,14 @@ async function generate(key, model, parts, limit, timeout, structured = false, c
 
 export async function runModel(env, order, parts, limit, options = {}) {
   const keys = getKeys(env);
-  const first = choose(env);
+  const first = choose(env, order[0]);
   const db = env.aiStore;
   let previous;
   const invalid = new Set();
-  const end = Math.min(Date.now() + (options.budget || 360000), env.jobDeadline ?? Infinity);
+  const end = Math.min(
+    Date.now() + (options.budget || 360000),
+    env.jobDeadline ?? Infinity,
+  );
   let attempts = 0;
   let failure = "NO_KEY";
   for (const model of order) {
@@ -175,6 +231,7 @@ export async function runModel(env, order, parts, limit, options = {}) {
       env.onAttempt?.(Boolean(previous));
       attempts++;
       if (previous) db?.event({ ...previous, to: model, next: i + 1 });
+      const started = Date.now();
       try {
         const answer = await generate(
           key,
@@ -185,6 +242,7 @@ export async function runModel(env, order, parts, limit, options = {}) {
           options.json,
           env.jobSignal,
         );
+        recordAttempt(db, model, i + 1, started, true);
         statusOf(db, model, i + 1, "OK");
         return { ...answer, key: i + 1 };
       } catch (e) {
@@ -195,6 +253,7 @@ export async function runModel(env, order, parts, limit, options = {}) {
           ? e.message
           : "TIMEOUT";
         if (failure === "BLOCKED") throw Error(failure);
+        recordAttempt(db, model, i + 1, started, false);
         previous = { model, slot: i + 1, reason: failure };
         statusOf(db, model, i + 1, failure);
         if (["HTTP_401", "INVALID_KEY"].includes(failure)) invalid.add(i);
@@ -341,11 +400,14 @@ export async function speechCaptions(env, id, lang, settings) {
 
 async function inventory(key) {
   const names = new Set();
-  const url = new URL("https://generativelanguage.googleapis.com/v1beta/models");
+  const url = new URL(
+    "https://generativelanguage.googleapis.com/v1beta/models",
+  );
   url.searchParams.set("pageSize", "1000");
   for (let page = 0; page < 4; page++) {
     const r = await fetch(url.href, {
-      headers: { "x-goog-api-key": key }, redirect: "manual",
+      headers: { "x-goog-api-key": key },
+      redirect: "manual",
       signal: AbortSignal.timeout(60000),
     });
     if (!r.ok) return "HTTP_" + r.status;
@@ -366,12 +428,20 @@ export async function listModels(env, check) {
   for (let i = 0; i < keys.length; i += 3) {
     check();
     const batch = keys.slice(i, i + 3);
-    results.push(...await Promise.all(batch.map(async (key, j) => ({
-      number: i + j + 1,
-      catalog: await inventory(key).catch(e =>
-        ["AbortError", "TimeoutError"].includes(e.name) ? "TIMEOUT" :
-          e.name === "SyntaxError" ? "INVALID_JSON" : "UNAVAILABLE"),
-    }))));
+    results.push(
+      ...(await Promise.all(
+        batch.map(async (key, j) => ({
+          number: i + j + 1,
+          catalog: await inventory(key).catch((e) =>
+            ["AbortError", "TimeoutError"].includes(e.name)
+              ? "TIMEOUT"
+              : e.name === "SyntaxError"
+                ? "INVALID_JSON"
+                : "UNAVAILABLE",
+          ),
+        })),
+      )),
+    );
   }
   return results;
 }
@@ -383,7 +453,9 @@ export async function probeKeys(env, model, check) {
   const results = [];
   for (let i = 0; i < keys.length; i += width) {
     const batch = keys.slice(i, i + width);
-    results.push(...await Promise.all(batch.map((key, j) => probe(key, i + j))));
+    results.push(
+      ...(await Promise.all(batch.map((key, j) => probe(key, i + j)))),
+    );
   }
   return results;
 
@@ -404,12 +476,20 @@ export async function probeKeys(env, model, check) {
       );
       tokens = answer.tokens;
       if (model === "flash38") {
-        const version = /^gemini-[a-z0-9._-]{1,80}$/.test(answer.version)
-          && !answer.version.includes(key) ? answer.version : "?";
+        const version =
+          /^gemini-[a-z0-9._-]{1,80}$/.test(answer.version) &&
+          !answer.version.includes(key)
+            ? answer.version
+            : "?";
         const counts = [answer.input, answer.output, answer.thoughts, tokens]
-          .map(n => Number.isSafeInteger(n) ? n : "?").join("/");
-        details = [version, answer.finish === "STOP" ? "STOP" : "?",
-          answer.text === "OK" ? "OK" : "OTHER", counts].join(" · ");
+          .map((n) => (Number.isSafeInteger(n) ? n : "?"))
+          .join("/");
+        details = [
+          version,
+          answer.finish === "STOP" ? "STOP" : "?",
+          answer.text === "OK" ? "OK" : "OTHER",
+          counts,
+        ].join(" · ");
       }
     } catch (e) {
       status = /^(HTTP_\d+|INVALID_KEY|NO_CONTENT|BLOCKED|TRUNCATED)$/.test(

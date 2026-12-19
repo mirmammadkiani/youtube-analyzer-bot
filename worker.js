@@ -15,6 +15,8 @@ import { route, permitted, failure, resultRows, modeName } from "./src/ui.js";
 import { analyze, runModel, labels, listModels, probeKeys } from "./src/ai.js";
 import { deliver } from "./src/delivery.js";
 import { trackJob } from "./src/progress.js";
+import { studyMenu } from "./src/study.js";
+import { subtitle } from "./src/subtitles.js";
 
 const ok = () => new Response("OK");
 const generic = () => new Response("Unavailable", { status: 503 });
@@ -278,7 +280,8 @@ export class Studio {
       const action = modeName(j.mode, user.lang);
       const pendingText = db.textDelivery(j.id);
       if (!pendingText) {
-        const controls = isGroup ? groupCancel(j.id)
+        const controls = isGroup
+          ? groupCancel(j.id)
           : [[b(t("لغو", "Cancel"), "cancel:" + j.id, "danger")]];
         await progress(
           "◐  <b>" +
@@ -296,8 +299,14 @@ export class Studio {
         );
         if (j.mode !== "probe") {
           tracker = trackJob({
-            job: j, lang: user.lang, action, rows: controls, tg, check,
-            messageId: () => db.one("SELECT progress FROM jobs WHERE id=?", j.id)?.progress,
+            job: j,
+            lang: user.lang,
+            action,
+            rows: controls,
+            tg,
+            check,
+            messageId: () =>
+              db.one("SELECT progress FROM jobs WHERE id=?", j.id)?.progress,
           });
           env.onAttempt = tracker.attempt;
           env.onSending = tracker.sending;
@@ -306,7 +315,9 @@ export class Studio {
           env.checkJob = check;
         }
       }
-      const rows = isGroup ? [] : resultRows({ ...j, lang: user.lang });
+      const rows = isGroup
+        ? []
+        : resultRows({ ...j, trackLang: j.lang, lang: user.lang });
       if (j.mode === "probe" && j.format === "catalog") {
         if (j.uid !== this.admin) throw Error("OFF");
         const checks = await checkCatalog(env, true);
@@ -338,14 +349,20 @@ export class Studio {
           catalogs.get(x.catalog).push(x.number);
         }
         for (const [catalog, slots] of catalogs) {
-          const heading = "فهرست گوگل · کلید " + slots.join(", ") +
+          const heading =
+            "فهرست گوگل · کلید " +
+            slots.join(", ") +
             "\nنمایش مدل به‌تنهایی دسترسی تولید را تأیید نمی‌کند.\n";
           for (let i = 0; i < catalog.length; i += 3600)
-            await tg.page(this.admin, heading + catalog.slice(i, i + 3600),
-              [[b("مدل و کلیدها", "admAI")]]);
+            await tg.page(this.admin, heading + catalog.slice(i, i + 3600), [
+              [b("مدل و کلیدها", "admAI")],
+            ]);
         }
         result = "INVENTORY";
-      } else if (j.mode === "probe" && ["all", "lite", "flash38"].includes(j.format)) {
+      } else if (
+        j.mode === "probe" &&
+        ["all", "lite", "flash38"].includes(j.format)
+      ) {
         if (j.uid !== this.admin) throw Error("OFF");
         const model = j.format === "all" ? db.prefs().model : j.format;
         const checks = await probeKeys(env, model, check);
@@ -361,7 +378,8 @@ export class Studio {
             x.status +
             " · " +
             x.ms +
-            " ms</code>" + (x.details ? "\n<code>" + x.details + "</code>" : ""),
+            " ms</code>" +
+            (x.details ? "\n<code>" + x.details + "</code>" : ""),
         );
         await tg.page(
           this.admin,
@@ -369,7 +387,9 @@ export class Studio {
             labels[model] +
             "</b>\n\n" +
             (lines.join("\n\n") || "کلیدی ثبت نشده است.") +
-            (model === "flash38" ? "\nتوکن‌ها به ترتیب ورودی، خروجی، تفکر و مجموع هستند." : "") +
+            (model === "flash38"
+              ? "\nتوکن‌ها به ترتیب ورودی، خروجی، تفکر و مجموع هستند."
+              : "") +
             "\n\nهر کلید فقط با مدل بالای گزارش بررسی شد. خطای 429 یعنی محدودیت درخواست.",
           [[b("مدل و کلیدها", "admAI")]],
         );
@@ -401,6 +421,21 @@ export class Studio {
         );
         result = r.model;
         tokens = r.tokens;
+      } else if (j.mode === "study") {
+        const track = await subtitle(env, j.video, j.lang, false, check, db);
+        check();
+        await tg.page(
+          j.uid,
+          "<b>" +
+            esc(j.title) +
+            "</b>\n" +
+            t(
+              "ابزار مطالعه آماده‌ست. تمرین‌ها از خود زیرنویس ساخته می‌شن.",
+              "Study tools are ready. Exercises use the original captions.",
+            ),
+          studyMenu(j, user.lang),
+        );
+        result = track.auto ? "auto" : "youtube";
       } else if (["sub", "translate", "generate"].includes(j.mode)) {
         result = pendingText
           ? await continueText(target, j, user, check, pendingText)
@@ -421,6 +456,13 @@ export class Studio {
         check();
         tracker.sending();
         await tg.article(j.uid, j, r, rows);
+        if (!isGroup && ["quick", "deep", "timeline"].includes(j.mode))
+          db.q(
+            "INSERT OR REPLACE INTO articles VALUES(?,?,?)",
+            j.id,
+            r.model,
+            r.text,
+          );
         result = r.model + (r.cached ? "_cache" : "");
         tokens = r.cached ? 0 : r.tokens;
       }
@@ -431,6 +473,30 @@ export class Studio {
       await tracker?.stop();
       const code = /^[A-Z0-9_]{1,30}$/.test(e.message) ? e.message : "ERROR";
       if (code === "CANCELLED") return;
+      if (
+        code === "SUB_SERVICE" &&
+        ["study", "sub"].includes(j.mode) &&
+        j.tries < 3 &&
+        Date.now() - j.created < 1800000
+      ) {
+        const delay = j.tries === 1 ? 60 : 300;
+        if (db.wait(j, Date.now() + delay * 1000, true)) {
+          await progress(
+            t(
+              "سرویس زیرنویس فعلاً پاسخ نمی‌ده. درخواستت در صف می‌مونه و ",
+              "The caption service is unavailable. I’ll retry in ",
+            ) +
+              (delay === 60
+                ? t("یک دقیقه", "one minute")
+                : t("پنج دقیقه", "five minutes")) +
+              t(" دیگه خودم دوباره تلاش می‌کنم.", "."),
+            isGroup
+              ? groupCancel(j.id)
+              : [[b(t("لغو", "Cancel"), "cancel:" + j.id, "danger")]],
+          );
+        }
+        return;
+      }
       if (
         code === "SUB_LIMIT" &&
         Number.isFinite(e.until) &&
@@ -453,7 +519,11 @@ export class Studio {
         const controls = [
           [b(t("لغو درخواست", "Cancel"), "cancel:" + j.id, "danger")],
         ];
-        if (j.mode === "sub" && permitted(db.prefs(), "generate"))
+        if (
+          j.mode === "sub" &&
+          j.lang !== "dual" &&
+          permitted(db.prefs(), "generate")
+        )
           controls.unshift([
             b(
               t("ساخت جداگانه با Gemini", "Generate separately with Gemini"),
@@ -476,7 +546,7 @@ export class Studio {
       }
       db.finish(j.id, "failed", code);
       const rows = [];
-      if (code === "LANGUAGE" && db.prefs().translation) {
+      if (code === "LANGUAGE" && j.mode !== "study" && db.prefs().translation) {
         rows.push([
           b(
             t("ترجمه با Gemini", "Translate with Gemini") +
@@ -488,6 +558,7 @@ export class Studio {
         ]);
       }
       if (
+        j.lang !== "dual" &&
         ["sub", "translate"].includes(j.mode) &&
         [
           "SUB_SERVICE",

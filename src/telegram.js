@@ -179,7 +179,11 @@ export class Telegram {
     form.set("chat_id", String(chat));
     form.set(
       "document",
-      new Blob([content], { type: "text/plain;charset=UTF-8" }),
+      new Blob([content], {
+        type: name.endsWith(".pdf")
+          ? "application/pdf"
+          : "text/plain;charset=UTF-8",
+      }),
       name,
     );
     form.set("caption", caption);

@@ -35,7 +35,71 @@ export function normalize(lines) {
   return cues;
 }
 
+// Sweep actual time boundaries. Never pair cues merely by their array index.
+export function alignTracks(fa, en) {
+  const events = [];
+  for (const [lang, lines] of [fa, en].entries()) {
+    for (const cue of lines) {
+      events.push(
+        { time: cue.start, lang, cue, start: true },
+        { time: cue.end, lang, cue, start: false },
+      );
+    }
+  }
+  events.sort((a, b) => a.time - b.time);
+  const active = [new Set(), new Set()],
+    lines = [];
+  let time = 0,
+    overlap = false;
+  for (const event of events) {
+    if (event.time > time && (active[0].size || active[1].size)) {
+      if (active[0].size && active[1].size) overlap = true;
+      const text = active
+        .map((set) => Array.from(set, (c) => c.text).join(" "))
+        .filter(Boolean)
+        .join("\n");
+      const last = lines.at(-1);
+      if (last && last.end === time && last.text === text)
+        last.end = event.time;
+      else lines.push({ start: time, end: event.time, text });
+    }
+    time = event.time;
+    const set = active[event.lang];
+    if (event.start) set.add(event.cue);
+    else set.delete(event.cue);
+    if (set.size > 20) throw Error("SUB_FORMAT");
+  }
+  if (!overlap) throw Error("NO_PAIR");
+  return lines;
+}
+
+async function pairedTrack(env, id, lang, db) {
+  const old =
+    db?.prefs().translation &&
+    (await env.BOT_KV.get("v3:translated:" + id + ":" + lang, "json").catch(
+      () => null,
+    ));
+  const track = await fetchCaptions(env, id, lang, normalize, db).catch((e) => {
+    if (e.message !== "NO_TRACK" && !old?.lines?.length) throw e;
+  });
+  if (track?.lang === lang) return track;
+  if (old?.lines?.length && old.lang === lang) return old;
+  throw Error("NO_PAIR");
+}
+
 export async function subtitle(env, id, lang, translate, check = () => {}, db) {
+  if (lang === "dual") {
+    const en = await pairedTrack(env, id, "en", db);
+    check();
+    const fa = await pairedTrack(env, id, "fa", db);
+    check();
+    return {
+      lang,
+      bilingual: true,
+      cachedTranslation: !!(fa.translated || en.translated),
+      lines: alignTracks(fa.lines, en.lines),
+    };
+  }
   const translationKey = "v3:translated:" + id + ":" + lang;
   if (translate) {
     const old = await env.BOT_KV.get(translationKey, "json").catch(() => null);

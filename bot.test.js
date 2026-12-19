@@ -6,6 +6,9 @@ import { parseLinks, watch, shared } from "./src/youtube.js";
 import { normalize, exportFiles, subtitle } from "./src/subtitles.js";
 import { analyze, runModel, checkCatalog } from "./src/ai.js";
 import { renderArticle } from "./src/telegram.js";
+import { alignTracks } from "./src/subtitles.js";
+import { lesson } from "./src/study.js";
+import { makePdf } from "./src/pdf.js";
 
 const id = "DHjqpvDnNGE";
 const real = watch(id);
@@ -198,6 +201,7 @@ async function app(t) {
       )
     ) {
       const first = u.hostname === "transcribeyoutube.com";
+      if (f.unavailable) return new Response("", { status: 503 });
       if (f.subLimit || (first && f.firstLimit))
         return new Response("", {
           status: 429,
@@ -217,10 +221,12 @@ async function app(t) {
     if (u.hostname === "generativelanguage.googleapis.com") {
       if (!opts.body) {
         if (u.pathname === "/v1beta/models")
-          return Response.json({ models: [
-            { name: "models/gemini-3.8-flash" },
-            { name: "models/<unsafe>" },
-          ] });
+          return Response.json({
+            models: [
+              { name: "models/gemini-3.8-flash" },
+              { name: "models/<unsafe>" },
+            ],
+          });
         f.catalog ??= [];
         f.catalog.push({
           name: u.pathname.split("/").pop(),
@@ -347,6 +353,202 @@ test("registration, review, ban, reopen and legacy revocations", async (t) => {
   await f.run("home", 10);
   assert.equal(f.store.user(10).status, "new");
 });
+test("bilingual tracks follow time boundaries and use no AI or AI allowance", async (t) => {
+  const f = await app(t);
+  const fa = [{ start: 0, end: 2000, text: "سلام" }],
+    en = [
+      { start: 0, end: 900, text: "Hi" },
+      { start: 900, end: 2000, text: "there" },
+    ];
+  assert.deepEqual(
+    alignTracks(fa, en).map((c) => c.text),
+    ["سلام\nHi", "سلام\nthere"],
+  );
+  for (const [lang, lines] of [
+    ["fa", fa],
+    ["en", en],
+  ])
+    f.kv.set("v3:track:" + id + ":" + lang, JSON.stringify({ lang, lines }));
+  await f.run("file:" + id + ":dual:srt");
+  await f.drain();
+  const file = f.calls.find((c) => c.method === "sendDocument");
+  assert.match(await file.document.text(), /سلام\nHi[\s\S]+سلام\nthere/);
+  assert.equal(f.store.day(2), 0);
+  assert.equal(f.api.length, 0);
+  assert.ok(!JSON.stringify(file.reply_markup).includes("learn:"));
+});
+test("a temporary caption outage resumes automatically without an AI call", async (t) => {
+  const f = await app(t);
+  f.unavailable = true;
+  await f.run("file:" + id + ":en:srt");
+  await f.drain();
+  assert.equal(f.store.one("SELECT result FROM jobs").result, "SUB_RETRY");
+  assert.equal(f.store.one("SELECT count(*) n FROM deferred").n, 1);
+  f.unavailable = false;
+  f.store.q("UPDATE deferred SET due=0");
+  await f.drain();
+  assert.equal(f.store.one("SELECT status FROM jobs").status, "done");
+  assert.equal(f.api.length, 0);
+});
+test("duration estimate uses the median and ignores cached results", async (t) => {
+  const f = await app(t);
+  assert.equal(f.store.estimate("deep"), 0);
+  for (const ms of [100, 100, 3000, 4000, 6000, 8000, 200000])
+    f.store.q(
+      "INSERT INTO jobs(mode,status,started,finished,result) VALUES('deep','done',1000,?,?)",
+      ms + 1000,
+      ms === 100 ? "flash_cache" : "flash",
+    );
+  assert.equal(f.store.estimate("deep"), 6);
+});
+test("bilingual downloads may reuse a previous translation without generating text", async (t) => {
+  const f = await app(t);
+  f.kv.set(
+    "v3:translated:" + id + ":fa",
+    JSON.stringify({
+      translated: true,
+      lang: "fa",
+      lines: [{ start: 250, end: 1750, text: "سلام" }],
+    }),
+  );
+  await f.run("file:" + id + ":dual:txt");
+  await f.drain();
+  assert.equal(f.store.one("SELECT result FROM jobs").result, "dualCached");
+  assert.equal(f.api.length, 0);
+});
+
+test("missing second language never triggers generation", async (t) => {
+  const f = await app(t);
+  await f.run("file:" + id + ":dual:vtt");
+  await f.drain();
+  assert.equal(f.store.one("SELECT result FROM jobs").result, "NO_PAIR");
+  assert.equal(f.api.length, 0);
+  assert.ok(!f.calls.some((c) => c.method === "sendDocument"));
+});
+test("study opens a real quiz, search, flashcards and PDF using only the source track", async (t) => {
+  const f = await app(t);
+  f.track = {
+    language: "en",
+    transcript: [
+      "Climate changes around mountains",
+      "Winter brings fresh snowfall",
+      "Learn several useful techniques",
+      "Bright stars above valleys",
+    ].map((text, i) => ({ text, start: i * 4, duration: 3 })),
+  };
+  await f.run("study:" + id + ":en");
+  await f.drain();
+  const job = f.store.one("SELECT * FROM jobs");
+  const key = "learn:" + job.id + ":";
+  assert.equal(job.status, "done");
+  await f.run(key + "card:0");
+  assert.match(f.last().text, /____/);
+  await f.run(key + "answer:0");
+  assert.match(f.last().text, /Climate/);
+  await f.run(key + "quiz:0");
+  const poll = f.last();
+  assert.equal(poll.method, "sendPoll");
+  assert.equal(poll.options.length, 4);
+  assert.equal(poll.options[poll.correct_option_ids[0]].text, "climate");
+  await f.run(key + "search");
+  await f.run({ text: "winter" });
+  assert.match(f.last().text, /00:04/);
+  await f.run(key + "review");
+  assert.match(f.last().text, /Bright/);
+  await f.run(key + "terms");
+  assert.match(f.last().text, /climate/);
+  await f.run(key + "pdf");
+  assert.equal(f.last().document.type, "application/pdf");
+  await f.run(key + "pdf", 1);
+  assert.ok(!f.last().document);
+  assert.equal(f.api.length, 0);
+  assert.equal(f.store.day(2), 0);
+  assert.ok(
+    lesson([{ start: 0, text: "امروز دربارهٔ تغییرات آب و هوا صحبت می‌کنیم" }])
+      .cards.length,
+  );
+});
+test("PDF preserves multiple pages and valid byte offsets", () => {
+  const data = makePdf(
+    "مرور ویدیو",
+    Array.from({ length: 100 }, () => ({
+      tag: "00:01",
+      text: "سلام دنیا · test",
+    })),
+  );
+  const raw = Buffer.from(data).toString("latin1");
+  assert.match(raw, /^%PDF-1.7/);
+  assert.match(raw, /\/Count [2-9]/);
+  assert.equal(
+    raw.slice(
+      +raw.match(/startxref\n(\d+)/)[1],
+      +raw.match(/startxref\n(\d+)/)[1] + 4,
+    ),
+    "xref",
+  );
+});
+test("private folders reject cross-user moves and follow unsave", async (t) => {
+  const f = await app(t);
+  await f.run("v:" + id);
+  await f.run("newFolder:" + id);
+  await f.run({ text: "آموزش <کلاس>" });
+  await f.run("folder:1");
+  assert.match(f.last().text, /&lt;کلاس&gt;/);
+  assert.equal(f.store.one("SELECT saved FROM shelf WHERE uid=2").saved, 1);
+  await f.run("folder:1", 1);
+  assert.doesNotMatch(f.last().text, /آموزش/);
+  await f.run("fileIn:" + id + ":1", 1);
+  assert.equal(f.store.one("SELECT count(*) n FROM filing").n, 1);
+  await f.run("unsave:" + id);
+  assert.equal(f.store.one("SELECT count(*) n FROM filing").n, 0);
+  await f.run("emptyFolder:1");
+  assert.equal(f.store.one("SELECT count(*) n FROM folders").n, 0);
+});
+test("history, export and feedback are owner-only, idempotent and reuse results", async (t) => {
+  const f = await app(t);
+  await f.run("an:" + id + ":deep");
+  await f.drain();
+  const job = f.store.one("SELECT * FROM jobs");
+  await f.run("reopen:" + job.id, 1);
+  assert.notEqual(f.last().method, "sendRichMessage");
+  await f.run("reopen:" + job.id);
+  assert.equal(f.last().method, "sendRichMessage");
+  await f.run("paper:" + job.id);
+  assert.equal(f.last().document.type, "application/pdf");
+  for (const n of [0, 1]) await f.run("vote:" + job.id + ":" + n);
+  await f.run("vote:" + job.id + ":0", 1);
+  assert.equal(f.store.one("SELECT sum(positive) n FROM ratings").n, 1);
+  await f.run("admStats", 1);
+  assert.match(f.last().text, /👍 ۱/);
+  await f.run("admSpeed", 1);
+  assert.match(f.last().text, /۱ از ۱/);
+  assert.equal(f.api.length, 1);
+  await f.run("an:" + id + ":ask");
+  await f.run({ text: "private" });
+  await f.drain();
+  assert.equal(f.store.one("SELECT count(*) n FROM articles").n, 1);
+  f.store.q("DELETE FROM jobs");
+  assert.equal(f.store.one("SELECT count(*) n FROM articles").n, 0);
+  assert.equal(f.store.one("SELECT count(*) n FROM ratings").n, 0);
+});
+test("routing prefers a reliable fast key after enough passive samples", async (t) => {
+  const f = await app(t);
+  f.env.GEMINI_KEYS = "key_A,key_B,key_C";
+  for (const [i, ms] of [30000, 3000, 40000].entries())
+    f.store.set(
+      "samples:flash38:" + (i + 1),
+      Array.from({ length: 6 }, () => ({ ms, ok: true, at: Date.now() })),
+    );
+  const result = await runModel(
+    f.room.env,
+    ["flash38"],
+    [{ text: "demo" }],
+    32,
+  );
+  assert.equal(result.key, 2);
+  assert.equal(f.api.length, 1);
+});
+
 test("private library, language and result preferences", async (t) => {
   const f = await app(t);
   await f.run({ caption: real });
@@ -403,13 +605,20 @@ for (const mode of ["quick", "timeline", "deep", "ask"])
   });
 test("parallel jobs share work and a cancelled producer does not cancel a follower", async () => {
   const aiStore = {};
-  const first = { aiStore }, second = { aiStore };
+  const first = { aiStore },
+    second = { aiStore };
   let requests = 0;
   const work = () => ++requests;
-  assert.deepEqual(await Promise.all([
-    shared(first, "one", work), shared(second, "one", work),
-  ]), [1, 1]);
-  const producer = shared(first, "two", () => { throw Error("CANCELLED"); });
+  assert.deepEqual(
+    await Promise.all([
+      shared(first, "one", work),
+      shared(second, "one", work),
+    ]),
+    [1, 1],
+  );
+  const producer = shared(first, "two", () => {
+    throw Error("CANCELLED");
+  });
   const follower = shared(second, "two", work);
   await assert.rejects(producer, /CANCELLED/);
   assert.equal(await follower, 2);
@@ -432,18 +641,21 @@ test("slow Gemini edits the same progress message and stops after delivery", asy
   await started.promise;
   const tick = async () => {
     t.mock.timers.tick(20000);
-    await new Promise(resolve => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
   };
   for (let i = 0; i < 4; i++) await tick();
-  const edits = () => f.calls.filter(c => c.text?.includes("زمان سپری‌شده"));
+  const edits = () => f.calls.filter((c) => c.text?.includes("زمان سپری‌شده"));
   assert.equal(edits().length, 4);
   assert.match(edits().at(-1).text, /۱:۲۰/);
   for (const edit of edits()) {
     assert.equal(edit.method, "editMessageText");
     assert.equal(edit.message_id, job.progress);
-    assert.equal(edit.reply_markup.inline_keyboard[0][0].callback_data, "cancel:" + job.id);
+    assert.equal(
+      edit.reply_markup.inline_keyboard[0][0].callback_data,
+      "cancel:" + job.id,
+    );
   }
-  assert.ok(deadlines.mock.calls.some(c => c.arguments[0] === 150000));
+  assert.ok(deadlines.mock.calls.some((c) => c.arguments[0] === 150000));
   slow.resolve();
   await draining;
   await tick();
@@ -457,10 +669,13 @@ test("cancelling while waiting aborts generation without starting fallback", asy
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
   await f.run("an:" + id + ":quick");
   const started = Promise.withResolvers();
-  f.onGenerate = signal => new Promise((resolve, reject) => {
-    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-    started.resolve();
-  });
+  f.onGenerate = (signal) =>
+    new Promise((resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), {
+        once: true,
+      });
+      started.resolve();
+    });
   const draining = f.drain();
   await started.promise;
   const job = f.store.one("SELECT id FROM jobs");
@@ -469,7 +684,7 @@ test("cancelling while waiting aborts generation without starting fallback", asy
   await draining;
   assert.equal(f.store.one("SELECT status FROM jobs").status, "cancelled");
   assert.equal(f.api.length, 1);
-  assert.ok(!f.calls.some(c => c.text?.includes("زمان سپری‌شده")));
+  assert.ok(!f.calls.some((c) => c.text?.includes("زمان سپری‌شده")));
 });
 
 test("a timeout leaves the next key healthy and reserves time for fallback", async (t) => {
@@ -479,10 +694,12 @@ test("a timeout leaves the next key healthy and reserves time for fallback", asy
   const env = f.room.env;
   const start = Date.now();
   t.mock.method(Date, "now", () => start + (f.api.length ? 150000 : 0));
-  f.onGenerate = () => { if (f.api.length === 1) throw Error("TIMEOUT"); };
+  f.onGenerate = () => {
+    if (f.api.length === 1) throw Error("TIMEOUT");
+  };
   const run = () => runModel(env, ["flash38", "lite"], [{ text: "ok" }], 512);
   assert.equal((await run()).model, "lite");
-  assert.ok(deadlines.mock.calls.some(c => c.arguments[0] === 90000));
+  assert.ok(deadlines.mock.calls.some((c) => c.arguments[0] === 90000));
   assert.equal((await run()).model, "flash38");
   assert.equal(f.api.at(-1).slot, "key_B");
 });
@@ -492,7 +709,9 @@ test("slow primary uses lite, successful result cached, legacy client receives H
   f.noRich = f.failPrimary = true;
   await f.run("an:" + id + ":quick");
   await f.drain();
-  const retries = f.calls.filter(c => c.text?.includes("دارم دوباره تلاش می‌کنم"));
+  const retries = f.calls.filter((c) =>
+    c.text?.includes("دارم دوباره تلاش می‌کنم"),
+  );
   assert.equal(retries.length, 1);
   assert.equal(retries[0].method, "editMessageText");
   assert.doesNotMatch(retries[0].text, /امتحان کن|درخواست بدی/);
@@ -782,16 +1001,21 @@ test("3.8 inventory and generation stay private, pinned and independent of selec
   assert.equal(f.api.length, 0);
   await f.run("admProbe38", 1);
   await f.drain();
-  assert.deepEqual(f.api.map(a => a.slot), ["key_A", "key_B", "key_C"]);
-  assert.ok(f.api.every(a => a.url.endsWith("gemini-3.8-flash:generateContent")));
+  assert.deepEqual(
+    f.api.map((a) => a.slot),
+    ["key_A", "key_B", "key_C"],
+  );
+  assert.ok(
+    f.api.every((a) => a.url.endsWith("gemini-3.8-flash:generateContent")),
+  );
   await f.run("admListModels", 1);
   await f.drain();
   assert.equal(f.api.length, 3);
-  const list = f.calls.find(c => c.text?.includes("فهرست گوگل"));
+  const list = f.calls.find((c) => c.text?.includes("فهرست گوگل"));
   assert.equal(list.chat_id, 1);
   assert.match(list.text, /1, 2, 3.*\ngemini-3.8-flash/s);
   assert.doesNotMatch(list.text, /unsafe|key_/);
-  assert.ok(f.calls.some(c => c.text?.includes("HTTP_403")));
+  assert.ok(f.calls.some((c) => c.text?.includes("HTTP_403")));
   assert.equal(f.store.prefs().model, "hydrogen");
   await f.run("admModel:flash38", 1);
   assert.equal(f.store.prefs().model, "flash38");

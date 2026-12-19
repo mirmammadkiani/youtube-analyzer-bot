@@ -1,4 +1,6 @@
 import { readMore } from "./reader.js";
+import { study } from "./study.js";
+import { library } from "./library.js";
 import { b, esc, link, local, count, commands } from "./telegram.js";
 import { valid, parseLinks, metadata, collection, watch } from "./youtube.js";
 import { manage } from "./admin.js";
@@ -8,6 +10,10 @@ export function failure(code, lang) {
   const t = local(lang);
   return (
     {
+      NO_PAIR: t(
+        "برای این ویدیو دو زیرنویس هم‌زمان فارسی و انگلیسی پیدا نکردم. ترجمهٔ جدیدی انجام نشد.",
+        "No matching Persian and English tracks were found. No translation was requested.",
+      ),
       NO_SPEECH: t(
         "گفتار کافی برای ساخت زیرنویس پیدا نشد.",
         "No transcribable speech found.",
@@ -66,10 +72,7 @@ export function failure(code, lang) {
         "This feature is currently paused.",
       ),
     }[code] ||
-    t(
-      "نتونستم این درخواست رو کامل کنم.",
-      "I couldn’t complete this request.",
-    )
+    t("نتونستم این درخواست رو کامل کنم.", "I couldn’t complete this request.")
   );
 }
 export function modeName(mode, lang) {
@@ -80,6 +83,7 @@ export function modeName(mode, lang) {
     timeline: t("فصل‌ها", "Chapters"),
     ask: t("پرسش", "Question"),
     sub: t("زیرنویس", "Subtitles"),
+    study: t("ابزار مطالعه", "Study tools"),
     translate: t("ترجمه زیرنویس", "Subtitle translation"),
     generate: t("زیرنویس تولیدی", "AI subtitles"),
     probe: "Gemini",
@@ -88,15 +92,25 @@ export function modeName(mode, lang) {
 export function resultRows(j) {
   const t = local(j.lang);
   return [
+    ...(j.mode === "sub" && (j.trackLang || j.lang) !== "dual"
+      ? [[b(t("تمرین و PDF", "Practice & PDF"), "learn:" + j.id + ":menu")]]
+      : []),
     [
       b(t("باز کردن ویدیو", "Video menu"), "v:" + j.video, "primary"),
       link(t("تماشا ↗", "Watch ↗"), watch(j.video)),
+    ],
+    [
+      b("👍", "vote:" + j.id + ":1"),
+      b("👎", "vote:" + j.id + ":0"),
+      ...(["quick", "deep", "timeline"].includes(j.mode)
+        ? [b("↓ PDF", "paper:" + j.id)]
+        : []),
     ],
   ];
 }
 export function permitted(p, mode) {
   if (mode === "probe") return true;
-  if (mode === "sub") return p.subtitles;
+  if (["sub", "study"].includes(mode)) return p.subtitles;
   if (mode === "generate") return p.analysis && p.subtitles && p.generation;
   if (mode === "translate") return p.subtitles && p.translation;
   return p.analysis;
@@ -117,6 +131,7 @@ export async function route(c, update) {
       "/library": "saved",
       "/status": "jobs",
       "/jobs": "jobs",
+      "/updates": "updates",
       "/cancel": "home",
       "/admin": "adm",
       "/quota": "admAI",
@@ -201,8 +216,18 @@ export async function route(c, update) {
     db.grant(u.id, "active");
   }
   const state = u.expires > Date.now() ? u.state : "";
+  if (a === "updates")
+    return page(
+      t(
+        "✅ <b>میوتیوب به‌روز شد</b>\n\nاز منوی ویدیو «مطالعه و تمرین» رو باز کن. می‌تونی بخش‌های منتخب زیرنویس رو مرور کنی، کلمه پیدا کنی، فلش‌کارت بسازی و آزمون بدی.\n\nدر بخش زیرنویس، اگر هر دو متن موجود باشن، می‌تونی فایل دوزبانه بگیری. متن و تحلیل‌های ذخیره‌شده رو هم می‌تونی به صورت پی‌دی‌اف دانلود کنی.\n\nپوشه‌ها و تحلیل‌های من رو در کتابخانه ببین. این امکانات سهمیهٔ هوش مصنوعی مصرف نمی‌کنن.\n\nبرای شروع /start رو بزن.",
+        "✅ <b>MeowTube updated</b>\n\nOpen Study & practice to review excerpts, search captions, practice with flashcards and take a quiz. Download bilingual captions when both tracks are available, or export transcripts and saved analyses as PDFs.\n\nLook for folders and saved analyses in Library. These tools use no AI quota.\n\nTap /start to begin.",
+      ),
+      [home],
+    );
   if (a && state) db.state(u.id);
   if (a.startsWith("adm") && admin) return manage(c, a);
+  const personal = library(c, a, text, state, resultRows, modeName);
+  if (personal) return personal;
   if (!a && state.startsWith("admText:") && admin && text)
     return manage(c, state, text);
   if (type === "read" && /^read:\d{1,15}:\d{1,5}:\d{1,7}:\d{1,2}$/.test(a)) {
@@ -239,7 +264,11 @@ export async function route(c, update) {
         "<b>راهنمای استودیو</b>\n\n<b>۱. ویدیو را انتخاب کن</b>\nلینک ویدیوی عمومی، ویدیوی کوتاه یا فهرست پخش یوتیوب را بفرست. اگر لینک زمان شروع دارد، باز هم کل ویدیو بررسی می‌شود.\n\n<b>۲. زیرنویس بگیر</b>\nابتدا قالب فایل و سپس زبان را انتخاب کن.\n\nبرای پخش‌کنندهٔ ویدیو  ·  <code>\u2066SRT\u2069</code>\nبرای وب  ·  <code>\u2066VTT\u2069</code>\nبرای خواندن متن  ·  <code>\u2066TXT\u2069</code>\n\nمتن کوتاه زیر فایل می‌آید. متن بلند را خودکار در چند پیام شماره‌دار می‌فرستم. برای رفتن به هر بخش، زمان آن را لمس کن.\n\n<b>۳. ویدیو را بررسی کن</b>\nخلاصه، تحلیل کامل یا زمان‌بندی را انتخاب کن. برای پرسیدن سؤال، «پرسش از ویدیو» را بزن.\n\nتحلیل و ترجمهٔ هوش مصنوعی ممکن است خطا داشته باشند.",
         "<b>Studio guide</b>\n\n<b>1. Choose a video</b>\nSend a public YouTube video, Short or playlist. A timestamp in a link still selects the whole video.\n\n<b>2. Download subtitles</b>\nChoose a format, then a language.\n\n<b>SRT</b> for video players\n<b>VTT</b> for the web\n<b>TXT</b> for reading\n\nShort transcripts appear below the file. Longer transcripts arrive automatically in numbered messages. Tap a timestamp to jump to that moment.\n\n<b>3. Explore the video</b>\nChoose a summary, full analysis or chapters. To ask a question, tap Ask about the video.\n\nAI analysis and translations may contain errors.",
       ),
-      [[b(t("پیام به پشتیبانی", "Contact support"), "support")], home],
+      [
+        [b(t("امکانات جدید", "What’s new"), "updates")],
+        [b(t("پیام به پشتیبانی", "Contact support"), "support")],
+        home,
+      ],
     );
   if (type === "format" && ["txt", "srt", "vtt"].includes(id)) {
     db.q("UPDATE users SET format=? WHERE id=?", id, u.id);
@@ -291,6 +320,10 @@ export async function route(c, update) {
           .slice(0, 7)
           .map((row) => [b(row.title.slice(0, 49), "v:" + row.video)]),
         nav,
+        [
+          b(t("📁 پوشه‌ها", "📁 Folders"), "folders"),
+          b(t("تحلیل‌های من", "My analyses"), "history"),
+        ],
         [
           b(
             saved ? t("اخیر", "Recent") : t("ذخیره‌شده‌ها", "Saved"),
@@ -371,6 +404,7 @@ export async function route(c, update) {
       ]);
     }
     await c.wake();
+    const estimate = db.estimate(mode);
     const m = await tg.page(
       u.id,
       "◷  <b>" +
@@ -383,7 +417,16 @@ export async function route(c, update) {
         t(
           "در صف است. نتیجه همین‌جا می‌رسد.",
           "Queued. The result will arrive here.",
-        ),
+        ) +
+        (estimate
+          ? "\n" +
+            t(
+              "زمان معمول پردازش پس از شروع  ·  ",
+              "Typical processing after start  ·  ",
+            ) +
+            count(estimate, u.lang) +
+            t(" ثانیه", " seconds")
+          : ""),
       [
         [
           b(t("لغو درخواست", "Cancel"), "cancel:" + job.id, "danger"),
@@ -397,6 +440,32 @@ export async function route(c, update) {
   if (!a && state.startsWith("ask:") && text) {
     db.state(u.id);
     return queue(state.slice(4), "ask", u.lang, u.format, text.slice(0, 750));
+  }
+  if (!a && state.startsWith("find:") && text) {
+    db.state(u.id);
+    return study(c, +state.slice(5), "find", 0, text.slice(0, 100));
+  }
+  if (
+    /^learn:\d{1,15}:(menu|search|card|answer|quiz|pdf|review|terms)(:\d{1,2})?$/.test(
+      a,
+    )
+  )
+    return study(c, +id, opt, Number(arg || 0));
+  if (type === "study" && valid(id) && settings.subtitles) {
+    if (["fa", "en"].includes(opt)) return queue(id, "study", opt, "txt");
+    return page(
+      t(
+        "<b>مطالعه با زیرنویس</b>\nمرور گزیده‌ها، جست‌وجو، فلش‌کارت، آزمون جای‌خالی و فایل پی‌دی‌اف، بدون مصرف سهمیهٔ هوش مصنوعی.\n\nاگر دریافت مستقیم از یوتیوب ممکن نباشه، فقط لینک عمومی و زبان به سرویس‌های دریافت زیرنویس فرستاده می‌شه.\n\nزبان متن موجود در ویدیو رو انتخاب کن.",
+        "<b>Study with captions</b>\nExcerpts, search, flashcards, quizzes and PDF without using your AI allowance.\n\nIf YouTube is unavailable, only the public link and language go to caption providers.\n\nChoose an available caption language.",
+      ),
+      [
+        [
+          b("فارسی", "study:" + id + ":fa"),
+          b("English", "study:" + id + ":en"),
+        ],
+        [b(t("بازگشت", "Back"), "v:" + id)],
+      ],
+    );
   }
   if (type === "an" && valid(id) && Object.hasOwn(tasks, opt)) {
     if (opt === "ask") {
@@ -437,6 +506,10 @@ export async function route(c, update) {
         ),
         row("fa", "فارسی"),
         row("en", "English"),
+        row(
+          "dual",
+          t("دوزبانه · بدون ترجمهٔ جدید", "Bilingual · no new translation"),
+        ),
         [b(t("‹ ویدیو", "‹ Video"), "v:" + id), ...home],
       ],
     );
@@ -474,7 +547,7 @@ export async function route(c, update) {
   if (
     ["file", "translate"].includes(type) &&
     valid(id) &&
-    ["fa", "en"].includes(opt) &&
+    (["fa", "en"].includes(opt) || (type === "file" && opt === "dual")) &&
     ["srt", "vtt", "txt"].includes(arg)
   )
     return queue(id, type === "file" ? "sub" : "translate", opt, arg);
@@ -505,6 +578,12 @@ export async function route(c, update) {
           "primary",
         ),
       ]);
+    rows.push([
+      ...(settings.subtitles
+        ? [b(t("📚 مطالعه و تمرین", "📚 Study & practice"), "study:" + videoId)]
+        : []),
+      b(t("📁 پوشه", "📁 Folder"), "organize:" + videoId),
+    ]);
     if (settings.analysis) {
       const action = (label, mode) => b(label, "an:" + videoId + ":" + mode);
       rows.push(

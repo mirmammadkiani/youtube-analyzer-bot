@@ -1,5 +1,5 @@
 import { b, count, esc, link } from "./telegram.js";
-import { getKeys, labels, health, keyLabel } from "./ai.js";
+import { getKeys, labels, health, keyLabel, performanceOf } from "./ai.js";
 
 const actions = {
   quick: "خلاصه",
@@ -7,6 +7,7 @@ const actions = {
   timeline: "فصل‌بندی",
   ask: "پرسش",
   sub: "دانلود زیرنویس",
+  study: "مطالعه با زیرنویس",
   translate: "ترجمهٔ زیرنویس",
   generate: "ساخت زیرنویس",
 };
@@ -114,6 +115,42 @@ export function reports(c, data, show) {
   const { db, env } = c;
   const [action, arg, page] = data.split(":");
   const p = db.prefs();
+  if (action === "admSpeed") {
+    const model = Object.hasOwn(labels, arg) ? arg : p.model;
+    const lines = getKeys(env).map((_, i) => {
+      const { n, ok, ms } = performanceOf(db, model, i + 1);
+      return (
+        "<b>کلید " +
+        count(i + 1) +
+        "</b>  ·  " +
+        (n
+          ? count(ok) +
+            " از " +
+            count(n) +
+            " موفق  ·  " +
+            count(Math.round((ok * 100) / n)) +
+            "٪" +
+            (ms == null
+              ? ""
+              : "\nمیانگین زمان پاسخ موفق  ·  " +
+                count(Math.round(ms / 100) / 10) +
+                " ثانیه")
+          : "بدون نمونه")
+      );
+    });
+    return show(
+      "<b>سرعت و پایداری  ·  " +
+        labels[model] +
+        "</b>\nحداکثر ۳۰ تلاش اخیر هر کلید در هفت روز گذشته، بدون آزمون اضافه.\n\n" +
+        lines.join("\n\n"),
+      [
+        ...Object.entries(labels).map(([m, title]) => [
+          b((m === model ? "✓  " : "") + title, "admSpeed:" + m),
+        ]),
+        [b("گزارش عملکرد", "admStats"), b("وضعیت کلیدها", "admHealth")],
+      ],
+    );
+  }
   if (action === "admHealth") {
     const keys = getKeys(env);
     const rows = keys.map((key, i) => {
@@ -144,6 +181,7 @@ export function reports(c, data, show) {
         (rows.join("\n\n") || "کلیدی وجود ندارد."),
       [
         [b("تازه‌سازی", "admHealth"), b("بررسی فهرست", "admCatalog")],
+        [b("سرعت و پایداری کلیدها", "admSpeed")],
         [b("آزمون Flash Lite", "admProbeLite"), b("مدل و کلیدها", "admAI")],
         [
           link(
@@ -197,6 +235,10 @@ export function reports(c, data, show) {
     "SELECT count(*) n FROM events WHERE category='ai' AND created>? AND json_extract(payload,'$.to') IS NOT NULL",
     since,
   ).n;
+  const votes = db.one(
+    "SELECT count(*) n,coalesce(sum(positive),0) good FROM ratings JOIN jobs ON jobs.id=ratings.job WHERE finished>?",
+    since,
+  );
   const rate =
     stats.ok + stats.failed
       ? count(Math.round((100 * stats.ok) / (stats.ok + stats.failed))) + "٪"
@@ -227,8 +269,17 @@ export function reports(c, data, show) {
       "<b>خروجی‌ها</b>\n" +
         (modes.map((m) => actions[m.mode] + "  ·  " + count(m.n)).join("\n") ||
           "هنوز خروجی ثبت نشده."),
+      "بازخورد  ·  👍 " +
+        count(votes.good) +
+        "   👎 " +
+        count(votes.n - votes.good),
       "بازاستفاده از فایل یا تحلیل  " +
         count(stats.reused) +
+        (stats.ok
+          ? "  ·  " +
+            count(Math.round((100 * stats.reused) / stats.ok)) +
+            "٪ از خروجی‌های موفق"
+          : "") +
         "\nتغییر مسیر Gemini  " +
         count(switches) +
         "\nتوکن تحلیل ثبت‌شده  " +
@@ -249,6 +300,7 @@ export function reports(c, data, show) {
         b("تغییر مسیر و خطا", "admEvents:ai:0"),
       ],
       [b("وضعیت مدل‌ها و کلیدها", "admHealth", "primary")],
+      [b("سرعت و پایداری کلیدها", "admSpeed")],
       [toggle("notifyJobs", "اعلان کاربر"), toggle("notifyAI", "اعلان مدل")],
       [toggle("monitor", "پایش دوره‌ای مدل‌ها")],
     ],

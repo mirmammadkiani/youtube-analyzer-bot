@@ -5,6 +5,11 @@ import { local } from "./telegram.js";
 function caption(job, desc, lang, index, size) {
   const t = local(lang);
   const label = {
+    dual: t("زیرنویس دوزبانه", "Bilingual captions"),
+    dualCached: t(
+      "دوزبانه با ترجمهٔ ذخیره‌شده",
+      "Bilingual with cached translation",
+    ),
     auto: t("خودکار یوتیوب", "YouTube auto captions"),
     translation: t("ترجمه با Gemini", "Gemini translation"),
     youtube: t("زیرنویس یوتیوب", "YouTube captions"),
@@ -16,7 +21,11 @@ function caption(job, desc, lang, index, size) {
   return (
     job.title +
     "\n" +
-    (job.lang === "fa" ? "فارسی" : "English") +
+    (job.lang === "dual"
+      ? "فارسی + English"
+      : job.lang === "fa"
+        ? "فارسی"
+        : "English") +
     "  ·  " +
     label +
     "  ·  " +
@@ -53,6 +62,8 @@ export async function deliver(studio, job, user, check, rows) {
   };
   const work = async () => {
     let existing = db.readFile(key);
+    if (existing?.kind === "dualCached" && !db.prefs().translation)
+      existing = null;
     let start = 0;
     if (existing) {
       await restoreText(studio, job, existing);
@@ -86,13 +97,17 @@ export async function deliver(studio, job, user, check, rows) {
             db,
           );
     check();
-    const kind = output.generated
-      ? "generated"
-      : output.translated
-        ? "translation"
-        : output.auto
-          ? "auto"
-          : "youtube";
+    const kind = output.bilingual
+      ? output.cachedTranslation
+        ? "dualCached"
+        : "dual"
+      : output.generated
+        ? "generated"
+        : output.translated
+          ? "translation"
+          : output.auto
+            ? "auto"
+            : "youtube";
     const parts = [...exportParts(output.lines, job.format)];
     const ids = existing?.ids.slice(0, start) || [];
     for (let i = start; i < parts.length; i++) {
