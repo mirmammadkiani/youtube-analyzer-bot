@@ -12,7 +12,7 @@ import { checkCatalog } from "./src/ai.js";
 import { Store } from "./src/store.js";
 import { Telegram, b, commands, esc, local } from "./src/telegram.js";
 import { route, permitted, failure, resultRows, modeName } from "./src/ui.js";
-import { analyze, runModel, labels, probeKeys } from "./src/ai.js";
+import { analyze, runModel, labels, listModels, probeKeys } from "./src/ai.js";
 import { deliver } from "./src/delivery.js";
 
 const ok = () => new Response("OK");
@@ -313,6 +313,23 @@ export class Studio {
           [[b("وضعیت مدل‌ها", "admHealth")]],
         );
         result = "CATALOG";
+      } else if (j.mode === "probe" && j.format === "inventory") {
+        if (j.uid !== this.admin) throw Error("OFF");
+        const checks = await listModels(env, check);
+        check();
+        const catalogs = new Map();
+        for (const x of checks) {
+          if (!catalogs.has(x.catalog)) catalogs.set(x.catalog, []);
+          catalogs.get(x.catalog).push(x.number);
+        }
+        for (const [catalog, slots] of catalogs) {
+          const heading = "فهرست گوگل · کلید " + slots.join(", ") +
+            "\nنمایش مدل به‌تنهایی دسترسی تولید را تأیید نمی‌کند.\n";
+          for (let i = 0; i < catalog.length; i += 3600)
+            await tg.page(this.admin, heading + catalog.slice(i, i + 3600),
+              [[b("مدل و کلیدها", "admAI")]]);
+        }
+        result = "INVENTORY";
       } else if (j.mode === "probe" && ["all", "lite", "flash38"].includes(j.format)) {
         if (j.uid !== this.admin) throw Error("OFF");
         const model = j.format === "all" ? db.prefs().model : j.format;
@@ -337,23 +354,10 @@ export class Studio {
             labels[model] +
             "</b>\n\n" +
             (lines.join("\n\n") || "کلیدی ثبت نشده است.") +
+            (model === "flash38" ? "\nتوکن‌ها به ترتیب ورودی، خروجی، تفکر و مجموع هستند." : "") +
             "\n\nهر کلید فقط با مدل بالای گزارش بررسی شد. خطای 429 یعنی محدودیت درخواست.",
           [[b("مدل و کلیدها", "admAI")]],
         );
-        if (model === "flash38") {
-          const catalogs = new Map();
-          for (const x of checks) {
-            if (!catalogs.has(x.catalog)) catalogs.set(x.catalog, []);
-            catalogs.get(x.catalog).push(x.number);
-          }
-          for (const [catalog, slots] of catalogs) {
-            const heading = "فهرست گوگل · کلید " + slots.join(", ") +
-              "\nتوکن‌های گزارش به ترتیب ورودی، خروجی، تفکر و مجموع هستند.\n";
-            for (let i = 0; i < catalog.length; i += 3600)
-              await tg.page(this.admin, heading + catalog.slice(i, i + 3600),
-                [[b("مدل و کلیدها", "admAI")]]);
-          }
-        }
         tokens = checks.reduce((sum, c) => sum + c.tokens, 0);
         result =
           "PROBE_" +

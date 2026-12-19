@@ -693,6 +693,9 @@ test("3.8 inventory and generation stay private, pinned and independent of selec
   await f.drain();
   assert.deepEqual(f.api.map(a => a.slot), ["key_A", "key_B", "key_C"]);
   assert.ok(f.api.every(a => a.url.endsWith("gemini-3.8-flash:generateContent")));
+  await f.run("admListModels", 1);
+  await f.drain();
+  assert.equal(f.api.length, 3);
   const list = f.calls.find(c => c.text?.includes("فهرست گوگل"));
   assert.equal(list.chat_id, 1);
   assert.match(list.text, /1, 2, 3.*\ngemini-3.8-flash/s);

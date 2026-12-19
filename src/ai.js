@@ -347,7 +347,7 @@ async function inventory(key) {
   url.searchParams.set("pageSize", "1000");
   for (let page = 0; page < 4; page++) {
     const r = await fetch(url.href, {
-      headers: { "x-goog-api-key": key }, redirect: "error",
+      headers: { "x-goog-api-key": key }, redirect: "manual",
       signal: AbortSignal.timeout(60000),
     });
     if (!r.ok) return "HTTP_" + r.status;
@@ -360,6 +360,22 @@ async function inventory(key) {
     url.searchParams.set("pageToken", body.nextPageToken);
   }
   return "PARTIAL " + [...names].sort().join(" · ");
+}
+
+export async function listModels(env, check) {
+  const keys = getKeys(env);
+  const results = [];
+  for (let i = 0; i < keys.length; i += 3) {
+    check();
+    const batch = keys.slice(i, i + 3);
+    results.push(...await Promise.all(batch.map(async (key, j) => ({
+      number: i + j + 1,
+      catalog: await inventory(key).catch(e =>
+        ["AbortError", "TimeoutError"].includes(e.name) ? "TIMEOUT" :
+          e.name === "SyntaxError" ? "INVALID_JSON" : "UNAVAILABLE"),
+    }))));
+  }
+  return results;
 }
 
 // Pin each admin check to exactly one key and one model. No automatic fallback.
@@ -376,9 +392,6 @@ export async function probeKeys(env, model, check) {
   async function probe(key, index) {
     check();
     const label = keyLabel(key);
-    const catalog = model === "flash38"
-      ? inventory(key).catch(e => ["AbortError", "TimeoutError"].includes(e.name)
-          ? "TIMEOUT" : "UNAVAILABLE") : "";
     let details = "";
     const start = Date.now();
     let status = "OK",
@@ -411,7 +424,7 @@ export async function probeKeys(env, model, check) {
     const ms = Date.now() - start;
     return {
       number: index + 1,
-      catalog: await catalog, details,
+      details,
       label,
       status,
       tokens,
