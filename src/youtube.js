@@ -106,16 +106,22 @@ export async function collection(item) {
 // Each Durable Object has its own request group. Never share promises across Worker contexts.
 const groups = new WeakMap();
 export function shared(env, key, operation) {
-  let group = groups.get(env);
-  if (!group) groups.set(env, (group = new Map()));
-  if (!group.has(key))
-    group.set(
-      key,
-      Promise.resolve()
-        .then(operation)
-        .finally(() => group.delete(key)),
-    );
-  return group.get(key);
+  // Job-local wrappers share the same Studio store, but not cancellation.
+  const owner = env.aiStore ?? env;
+  let group = groups.get(owner);
+  if (!group) groups.set(owner, (group = new Map()));
+  if (group.has(key)) {
+    return group.get(key).catch(error => {
+      if (!["CANCELLED", "OFF"].includes(error.message)) throw error;
+      env.checkJob?.();
+      return shared(env, key, operation);
+    });
+  }
+  const pending = Promise.resolve()
+    .then(operation)
+    .finally(() => group.delete(key));
+  group.set(key, pending);
+  return pending;
 }
 export function cached(env, key, load, ttl = 86400) {
   return shared(env, "cache:" + key, () => readThrough(env, key, load, ttl));

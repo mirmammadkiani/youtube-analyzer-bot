@@ -67,7 +67,7 @@ function choose(env) {
   return slot;
 }
 
-async function generate(key, model, parts, limit, timeout, structured = false) {
+async function generate(key, model, parts, limit, timeout, structured = false, cancel) {
   const stream = model === "hydrogen";
   const route = stream ? "streamGenerateContent?alt=sse" : "generateContent";
   const config = {
@@ -90,7 +90,9 @@ async function generate(key, model, parts, limit, timeout, structured = false) {
     {
       method: "POST",
       redirect: "manual",
-      signal: AbortSignal.timeout(timeout),
+      signal: cancel && AbortSignal.any
+        ? AbortSignal.any([cancel, AbortSignal.timeout(timeout)])
+        : AbortSignal.timeout(timeout),
       headers: { "x-goog-api-key": key, "content-type": "application/json" },
       body: JSON.stringify({
         contents: [{ role: "user", parts }],
@@ -145,7 +147,8 @@ export async function runModel(env, order, parts, limit, options = {}) {
   const db = env.aiStore;
   let previous;
   const invalid = new Set();
-  const end = Date.now() + (options.budget || 72000);
+  const end = Math.min(Date.now() + (options.budget || 360000), env.jobDeadline ?? Infinity);
+  let attempts = 0;
   let failure = "NO_KEY";
   for (const model of order) {
     const outage = paused(db, model);
@@ -166,18 +169,11 @@ export async function runModel(env, order, parts, limit, options = {}) {
       }
       const remaining = end - Date.now();
       if (remaining < 900) throw Error(failure);
-      const ms = Math.min(
-        remaining,
-        model === "hydrogen"
-          ? order.length === 1
-            ? 55000
-            : 28000
-          : model === "flash38"
-            ? 55000
-          : model === "lite"
-            ? 27000
-            : 35000,
-      );
+      env.checkJob?.();
+      const windows = options.windows || [150000, 90000, 60000, 60000];
+      const ms = Math.min(remaining, windows[attempts] ?? 60000);
+      env.onAttempt?.(Boolean(previous));
+      attempts++;
       if (previous) db?.event({ ...previous, to: model, next: i + 1 });
       try {
         const answer = await generate(
@@ -187,10 +183,12 @@ export async function runModel(env, order, parts, limit, options = {}) {
           limit,
           ms,
           options.json,
+          env.jobSignal,
         );
         statusOf(db, model, i + 1, "OK");
         return { ...answer, key: i + 1 };
       } catch (e) {
+        env.checkJob?.();
         failure = /^(HTTP_\d+|INVALID_KEY|NO_CONTENT|BLOCKED|TRUNCATED)$/.test(
           e.message,
         )
@@ -262,7 +260,7 @@ export async function translateLines(env, lines, lang) {
     subtitleModels(env.aiStore?.prefs()),
     [{ text: prompt }],
     8192,
-    { json: true, budget: 45000 },
+    { json: true, budget: 240000, windows: [120000, 60000, 60000] },
   );
   let array;
   try {
@@ -309,7 +307,7 @@ export async function speechCaptions(env, id, lang, settings) {
     order,
     [{ fileData: { fileUri: watch(id) } }, { text: prompt }],
     16384,
-    { json: schema, budget: 72000 },
+    { json: schema, budget: 300000 },
   );
   const time = (s) => {
     const m = /^(\d{2}):([0-5]\d):([0-5]\d)[.,](\d{3})$/.exec(s);
@@ -479,7 +477,7 @@ function statusOf(db, model, n, status, metadata = false) {
       "TIMEOUT",
     ].includes(status)
   ) {
-    k = scope(model);
+    if (status !== "TIMEOUT") k = scope(model);
     minutes = status === "HTTP_429" ? 5 : 3;
   } else return;
   const current = db.get(k);

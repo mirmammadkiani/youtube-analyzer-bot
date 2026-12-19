@@ -36,6 +36,7 @@ export async function deliver(studio, job, user, check, rows) {
   }
   const pending = [];
   const sendPart = async (kind, i, total, send) => {
+    env.onSending?.();
     const preview = withText(
       db,
       job,

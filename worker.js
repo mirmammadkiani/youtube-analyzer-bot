@@ -14,6 +14,7 @@ import { Telegram, b, commands, esc, local } from "./src/telegram.js";
 import { route, permitted, failure, resultRows, modeName } from "./src/ui.js";
 import { analyze, runModel, labels, listModels, probeKeys } from "./src/ai.js";
 import { deliver } from "./src/delivery.js";
+import { trackJob } from "./src/progress.js";
 
 const ok = () => new Response("OK");
 const generic = () => new Response("Unavailable", { status: 503 });
@@ -242,11 +243,12 @@ export class Studio {
     }
   }
   async process(j) {
-    const { db, env } = this;
+    const { db } = this;
+    const env = Object.create(this.env);
     const isGroup = j.uid < 0;
     const user = isGroup ? groupContext(db, j) : db.user(j.uid),
       tg = inTopic(this.tg, user.thread),
-      target = isGroup ? { db, env, tg, uploads: this.uploads } : this,
+      target = { db, env, tg, uploads: this.uploads },
       t = local(user.lang);
     const check = () => {
       if (
@@ -268,13 +270,16 @@ export class Studio {
       const id = db.one("SELECT progress FROM jobs WHERE id=?", j.id)?.progress;
       if (id) await tg.page(j.uid, text, rows, id).catch(() => {});
     };
+    let tracker;
     let result = "",
       tokens = 0;
     try {
       check();
       const action = modeName(j.mode, user.lang);
       const pendingText = db.textDelivery(j.id);
-      if (!pendingText)
+      if (!pendingText) {
+        const controls = isGroup ? groupCancel(j.id)
+          : [[b(t("لغو", "Cancel"), "cancel:" + j.id, "danger")]];
         await progress(
           "◐  <b>" +
             action +
@@ -287,10 +292,20 @@ export class Studio {
               "در حال پردازش… می‌توانی گفت‌وگو را ببندی.",
               "Working… You can close this chat.",
             ),
-          isGroup
-            ? groupCancel(j.id)
-            : [[b(t("لغو", "Cancel"), "cancel:" + j.id, "danger")]],
+          controls,
         );
+        if (j.mode !== "probe") {
+          tracker = trackJob({
+            job: j, lang: user.lang, action, rows: controls, tg, check,
+            messageId: () => db.one("SELECT progress FROM jobs WHERE id=?", j.id)?.progress,
+          });
+          env.onAttempt = tracker.attempt;
+          env.onSending = tracker.sending;
+          env.jobSignal = tracker.signal;
+          env.jobDeadline = j.started + 450000;
+          env.checkJob = check;
+        }
+      }
       const rows = isGroup ? [] : resultRows({ ...j, lang: user.lang });
       if (j.mode === "probe" && j.format === "catalog") {
         if (j.uid !== this.admin) throw Error("OFF");
@@ -390,7 +405,10 @@ export class Studio {
         result = pendingText
           ? await continueText(target, j, user, check, pendingText)
           : await deliver(target, j, user, check, rows);
-        if (!result) return;
+        if (!result) {
+          await tracker?.stop();
+          return;
+        }
       } else {
         const r = await analyze(
           env,
@@ -401,13 +419,16 @@ export class Studio {
           j.question,
         );
         check();
+        tracker.sending();
         await tg.article(j.uid, j, r, rows);
         result = r.model + (r.cached ? "_cache" : "");
         tokens = r.cached ? 0 : r.tokens;
       }
+      await tracker?.stop();
       db.finish(j.id, "done", result, tokens);
       await progress("✓  " + action + "  ·  #" + j.id + "\n" + esc(j.title));
     } catch (e) {
+      await tracker?.stop();
       const code = /^[A-Z0-9_]{1,30}$/.test(e.message) ? e.message : "ERROR";
       if (code === "CANCELLED") return;
       if (

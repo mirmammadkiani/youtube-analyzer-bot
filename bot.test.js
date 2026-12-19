@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import assert from "node:assert/strict";
 import worker, { Studio } from "./worker.js";
-import { parseLinks, watch } from "./src/youtube.js";
+import { parseLinks, watch, shared } from "./src/youtube.js";
 import { normalize, exportFiles, subtitle } from "./src/subtitles.js";
 import { analyze, runModel, checkCatalog } from "./src/ai.js";
 import { renderArticle } from "./src/telegram.js";
@@ -234,6 +234,7 @@ async function app(t) {
       }
       const body = JSON.parse(opts.body);
       api.push({ url: raw, body, slot: opts.headers["x-goog-api-key"] });
+      if (f.onGenerate) await f.onGenerate(opts.signal);
       if (f.reject === api.at(-1).slot)
         return new Response("", { status: 403 });
       if (f.aiLimit) return new Response("", { status: 429 });
@@ -400,6 +401,92 @@ for (const mode of ["quick", "timeline", "deep", "ask"])
     assert.doesNotMatch(rich.html, /SECRET|<unsafe>/);
     assert.equal(f.store.one("SELECT status FROM jobs").status, "done");
   });
+test("parallel jobs share work and a cancelled producer does not cancel a follower", async () => {
+  const aiStore = {};
+  const first = { aiStore }, second = { aiStore };
+  let requests = 0;
+  const work = () => ++requests;
+  assert.deepEqual(await Promise.all([
+    shared(first, "one", work), shared(second, "one", work),
+  ]), [1, 1]);
+  const producer = shared(first, "two", () => { throw Error("CANCELLED"); });
+  const follower = shared(second, "two", work);
+  await assert.rejects(producer, /CANCELLED/);
+  assert.equal(await follower, 2);
+});
+
+test("slow Gemini edits the same progress message and stops after delivery", async (t) => {
+  const f = await app(t);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const deadlines = t.mock.method(AbortSignal, "timeout");
+  await f.run("admModel:flash38", 1);
+  await f.run("an:" + id + ":quick");
+  const job = f.store.one("SELECT * FROM jobs");
+  const slow = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  f.onGenerate = async () => {
+    started.resolve();
+    await slow.promise;
+  };
+  const draining = f.drain();
+  await started.promise;
+  const tick = async () => {
+    t.mock.timers.tick(20000);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  for (let i = 0; i < 4; i++) await tick();
+  const edits = () => f.calls.filter(c => c.text?.includes("زمان سپری‌شده"));
+  assert.equal(edits().length, 4);
+  assert.match(edits().at(-1).text, /۱:۲۰/);
+  for (const edit of edits()) {
+    assert.equal(edit.method, "editMessageText");
+    assert.equal(edit.message_id, job.progress);
+    assert.equal(edit.reply_markup.inline_keyboard[0][0].callback_data, "cancel:" + job.id);
+  }
+  assert.ok(deadlines.mock.calls.some(c => c.arguments[0] === 150000));
+  slow.resolve();
+  await draining;
+  await tick();
+  assert.equal(edits().length, 4);
+  assert.equal(f.api.length, 1);
+  assert.equal(f.store.one("SELECT status FROM jobs").status, "done");
+});
+
+test("cancelling while waiting aborts generation without starting fallback", async (t) => {
+  const f = await app(t);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  await f.run("an:" + id + ":quick");
+  const started = Promise.withResolvers();
+  f.onGenerate = signal => new Promise((resolve, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    started.resolve();
+  });
+  const draining = f.drain();
+  await started.promise;
+  const job = f.store.one("SELECT id FROM jobs");
+  await f.run("cancel:" + job.id);
+  t.mock.timers.tick(20000);
+  await draining;
+  assert.equal(f.store.one("SELECT status FROM jobs").status, "cancelled");
+  assert.equal(f.api.length, 1);
+  assert.ok(!f.calls.some(c => c.text?.includes("زمان سپری‌شده")));
+});
+
+test("a timeout leaves the next key healthy and reserves time for fallback", async (t) => {
+  const f = await app(t);
+  f.env.GEMINI_KEYS = "key_A,key_B";
+  const deadlines = t.mock.method(AbortSignal, "timeout");
+  const env = f.room.env;
+  const start = Date.now();
+  t.mock.method(Date, "now", () => start + (f.api.length ? 150000 : 0));
+  f.onGenerate = () => { if (f.api.length === 1) throw Error("TIMEOUT"); };
+  const run = () => runModel(env, ["flash38", "lite"], [{ text: "ok" }], 512);
+  assert.equal((await run()).model, "lite");
+  assert.ok(deadlines.mock.calls.some(c => c.arguments[0] === 90000));
+  assert.equal((await run()).model, "flash38");
+  assert.equal(f.api.at(-1).slot, "key_B");
+});
+
 test("slow primary uses lite, successful result cached, legacy client receives HTML", async (t) => {
   const f = await app(t);
   f.noRich = f.failPrimary = true;
