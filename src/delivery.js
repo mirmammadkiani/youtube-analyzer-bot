@@ -46,7 +46,8 @@ export async function deliver(studio, job, user, check, rows) {
     );
     check();
     const sent = await send(preview.caption, preview.rows);
-    if (preview.page) pending.push({ part: i, reply: sent?.message_id });
+    if (job.uid > 0 && preview.page)
+      pending.push({ part: i, reply: sent?.message_id });
     return sent;
   };
   const work = async () => {

@@ -29,6 +29,10 @@ export class Store {
       CREATE TABLE IF NOT EXISTS shelf (
         uid INTEGER,video TEXT,title TEXT,updated INTEGER,saved INTEGER DEFAULT 0,PRIMARY KEY(uid,video)
       );
+      CREATE TABLE IF NOT EXISTS bot_groups(id INTEGER PRIMARY KEY,title TEXT,status TEXT DEFAULT 'pending',daily INTEGER DEFAULT 10);
+      CREATE TABLE IF NOT EXISTS group_menus(id INTEGER PRIMARY KEY AUTOINCREMENT,chat INTEGER,owner INTEGER,video TEXT,thread INTEGER,created INTEGER);
+      CREATE INDEX IF NOT EXISTS group_expiry ON group_menus(created);
+      CREATE TABLE IF NOT EXISTS group_requests(job INTEGER PRIMARY KEY,chat INTEGER,owner INTEGER,thread INTEGER);
       CREATE TABLE IF NOT EXISTS received (id INTEGER PRIMARY KEY,created INTEGER);
       CREATE TABLE IF NOT EXISTS jobs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,uid INTEGER,video TEXT,title TEXT,mode TEXT,lang TEXT,format TEXT,
@@ -36,6 +40,7 @@ export class Store {
         finished INTEGER DEFAULT 0,tries INTEGER DEFAULT 0,progress INTEGER DEFAULT 0,
         result TEXT DEFAULT '',tokens INTEGER DEFAULT 0
       );
+      CREATE TRIGGER IF NOT EXISTS group_job_cleanup AFTER DELETE ON jobs BEGIN DELETE FROM group_requests WHERE job=OLD.id; END;
       CREATE INDEX IF NOT EXISTS queue ON jobs(status,id);
       CREATE INDEX IF NOT EXISTS activity ON jobs(uid,created);
       CREATE TABLE IF NOT EXISTS events (
@@ -355,6 +360,7 @@ export class Store {
   }
   prune() {
     const now = Date.now();
+    this.q("DELETE FROM group_menus WHERE created<?", now - 1800000);
     this.q("DELETE FROM events WHERE created<?", now - 7 * 86400000);
     this.q("DELETE FROM documents WHERE expires<=?", now);
     this.q("DELETE FROM reading WHERE expires<=?", now);

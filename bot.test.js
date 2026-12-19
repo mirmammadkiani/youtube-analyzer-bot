@@ -157,6 +157,11 @@ async function app(t) {
           ? Object.fromEntries(opts.body)
           : JSON.parse(opts.body);
       calls.push({ method, ...body });
+      if (method === "getMe")
+        return Response.json({
+          ok: true,
+          result: { id: 99, username: "VideoBot" },
+        });
       if (
         method === "sendDocument" &&
         f.failRef &&
@@ -256,9 +261,18 @@ async function app(t) {
     }
     throw Error("Unexpected URL");
   });
-  f.run = async (value, uid = 2, secret = "secret", key = ++seq) => {
+  f.run = async (value, uid = 2, secret = "secret", key = ++seq, chat) => {
     const from = { id: uid, first_name: "<User>" },
       message = { from, message_id: 7, chat: { id: uid, type: "private" } };
+    if (chat)
+      Object.assign(message, {
+        chat,
+        is_topic_message: true,
+        message_thread_id: 14,
+        ...(typeof value === "string"
+          ? { from: { id: 99, is_bot: true } }
+          : {}),
+      });
     const update =
       typeof value === "string"
         ? { callback_query: { from, id: "x", data: value, message } }
@@ -965,4 +979,85 @@ test("localized help, commands and menu descriptions stay separate", async (t) =
       menu.scope?.chat_id === 1,
     );
   }
+});
+for (const type of ["group", "supergroup"])
+  test(
+    type +
+      " requires owner approval then replies directly to ordinary links in the same topic",
+    async (t) => {
+      const f = await app(t);
+      const chat = { type, id: -1234, title: "my <test>" };
+      const run = (x, u = 2) => f.run(x, u, "secret", undefined, chat);
+      await run({ text: "hi" });
+      assert.equal(f.calls.length, 0);
+      await run({ text: real });
+      assert.equal(
+        f.store.one("SELECT status FROM bot_groups").status,
+        "pending",
+      );
+      assert.equal(f.api.length + f.probes.length, 0);
+      await run("admGroup:-1234:allow", 1);
+      await f.run("admGroup:-1234:allow", 2);
+      assert.equal(
+        f.store.one("SELECT status FROM bot_groups").status,
+        "pending",
+      );
+      await f.run("admGroups", 1);
+      assert.match(f.last().text, /VideoBot/);
+      await f.run("admGroup:-1234:allow", 1);
+      await run({ text: "look " + real });
+      const menu = f.last();
+      assert.equal(menu.chat_id, chat.id);
+      assert.equal(menu.reply_parameters.message_id, 7);
+      assert.equal(menu.message_thread_id, 14);
+      const action = menu.reply_markup.inline_keyboard[0][0].callback_data;
+      await run(action, 3);
+      assert.equal(f.store.active(chat.id).length, 0);
+      await run(action);
+      await run(action);
+      assert.equal(f.store.active(chat.id).length, 1);
+      await f.drain();
+      assert.equal(f.store.one("SELECT status FROM jobs").status, "done");
+      const answer = f.calls.find((c) => c.rich_message);
+      assert.equal(answer.chat_id, chat.id);
+      assert.equal(answer.message_thread_id, 14);
+      assert.equal(f.store.day(2), 0);
+      await f.run("admGroup:-1234:1", 1);
+      await run({ caption: real });
+      await run(f.last().reply_markup.inline_keyboard[1][1].callback_data);
+      assert.equal(f.store.active(chat.id).length, 0);
+      assert.match(f.last().text, /سهمیه/);
+      await f.run("admGroup:-1234:5", 1);
+      await run({ caption: real });
+      await run(f.last().reply_markup.inline_keyboard[1][1].callback_data);
+      await f.drain();
+      const doc = f.calls.find((c) => c.document);
+      assert.equal(+doc.chat_id, chat.id);
+      assert.equal(+doc.message_thread_id, 14);
+      await run({ text: real });
+      await run(f.last().reply_markup.inline_keyboard[0][1].callback_data);
+      await f.run("admGroup:-1234:deny", 1);
+      await f.drain();
+      assert.equal(f.api.length, 1);
+      assert.equal(f.store.active(chat.id).length, 0);
+      assert.equal(f.store.user(chat.id), undefined);
+    },
+  );
+test("group privacy command, blocked members, channels and cross-chat callbacks", async (t) => {
+  const f = await app(t);
+  const chat = { type: "group", id: -100, title: "A" };
+  const run = (value, uid = 2, c = chat) =>
+    f.run(value, uid, "secret", undefined, c);
+  await run({ text: "/yt@WrongBot" });
+  await run({ text: real }, 4);
+  await run({ text: real }, 2, { ...chat, type: "channel" });
+  assert.equal(f.store.one("SELECT count(*) n FROM bot_groups").n, 0);
+  await run({ text: "/yt@VideoBot" });
+  await f.run("admGroup:-100:allow", 1);
+  await run({ text: real });
+  const action = f.last().reply_markup.inline_keyboard[0][0].callback_data;
+  await run(action, 2, { ...chat, id: -222 });
+  await run("admNews", 1);
+  await run("an:" + id + ":deep");
+  assert.equal(f.store.one("SELECT count(*) n FROM jobs").n, 0);
 });

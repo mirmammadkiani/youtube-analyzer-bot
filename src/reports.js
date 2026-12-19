@@ -41,7 +41,11 @@ const time = (ms) =>
 function line(db, event) {
   const e = JSON.parse(event.payload);
   if (event.category === "job") {
-    const u = db.user(e.uid);
+    const owner =
+      e.uid < 0
+        ? db.one("SELECT owner FROM group_requests WHERE job=?", e.job)?.owner
+        : e.uid;
+    const u = db.user(owner || e.uid);
     const name = esc(
       (u?.name || "کاربر")
         .replace(/[\n\r\u202a-\u202e\u2066-\u2069]/g, " ")
@@ -50,7 +54,8 @@ function line(db, event) {
     return (
       name +
       "  ·  <code>" +
-      e.uid +
+      (owner || e.uid) +
+      (e.uid < 0 ? " · گروه" : "") +
       "</code>\n" +
       actions[e.mode] +
       "  ·  " +

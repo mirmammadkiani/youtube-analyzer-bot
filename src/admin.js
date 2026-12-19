@@ -1,3 +1,4 @@
+import { groupPanel } from "./groups.js";
 import { reports } from "./reports.js";
 import { quotaSnapshot } from "./sources.js";
 import { b, esc, count, link } from "./telegram.js";
@@ -34,6 +35,8 @@ export async function manage(c, data, input = "") {
   const total = (sql, ...args) =>
     count(one("SELECT count(*) n FROM " + sql, ...args).n);
   const show = (text, rows = []) => page(text, [...rows, back]);
+  if (["admGroup", "admGroups"].includes(action))
+    return groupPanel(db, show, data, tg);
   const people = (filter = "active", n = 0) => {
     const offset = Math.max(0, Number(n) || 0);
     const users = q(
@@ -121,7 +124,10 @@ export async function manage(c, data, input = "") {
           b("درخواست‌ها", "admPeople:pending"),
         ],
         [b("تنظیمات", "admSettings"), b("مدل و کلیدها", "admAI")],
-        [b("سهمیه و کش زیرنویس", "admCaptions")],
+        [
+          b("مدیریت گروه‌ها", "admGroups"),
+          b("سهمیه و کش زیرنویس", "admCaptions"),
+        ],
         [b("صف پردازش", "admJobs"), b("گزارش عملکرد", "admStats")],
         [b("پیام همگانی", "admNews"), b("حمایت مالی", "admDonate")],
         [b("به‌روزرسانی منوی تلگرام", "admSync")],

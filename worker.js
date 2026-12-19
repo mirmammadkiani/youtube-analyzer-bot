@@ -1,3 +1,11 @@
+import { parseLinks } from "./src/youtube.js";
+import {
+  groupRoute,
+  groupContext,
+  group,
+  inTopic,
+  groupCancel,
+} from "./src/groups.js";
 import { continueText } from "./src/reader.js";
 import { flush } from "./src/reports.js";
 import { checkCatalog } from "./src/ai.js";
@@ -127,12 +135,24 @@ export class Studio {
     const cb = update.callback_query,
       msg = cb?.message || update.message,
       from = cb?.from || msg?.from;
+    const isGroup =
+      ["group", "supergroup"].includes(msg?.chat?.type) &&
+      Number.isSafeInteger(msg.chat.id) &&
+      msg.chat.id < 0;
     if (
       !Number.isSafeInteger(update.update_id) ||
       !Number.isSafeInteger(from?.id) ||
       from.is_bot ||
-      msg?.chat?.type !== "private" ||
-      msg.chat.id !== from.id
+      from.id <= 0 ||
+      (!cb && msg?.sender_chat) ||
+      (!isGroup && (msg?.chat?.type !== "private" || msg.chat.id !== from.id))
+    )
+      return ok();
+    if (
+      isGroup &&
+      !cb &&
+      !/^\/yt@\w+/i.test(msg.text || "") &&
+      !parseLinks(msg).some((x) => x.id)
     )
       return ok();
     if (
@@ -149,6 +169,12 @@ export class Studio {
           .call("answerCallbackQuery", { callback_query_id: cb.id })
           .catch(() => {}),
       );
+    if (isGroup) {
+      this.ctx.waitUntil(
+        groupRoute(this, update, from, msg, permitted, failure).catch(() => {}),
+      );
+      return ok();
+    }
     this.ctx.waitUntil(
       this.dispatch(update, from, msg).catch(async (e) => {
         const lang = db.user(from.id)?.lang || "fa";
@@ -216,15 +242,25 @@ export class Studio {
     }
   }
   async process(j) {
-    const { db, env, tg } = this;
-    const user = db.user(j.uid),
+    const { db, env } = this;
+    const isGroup = j.uid < 0;
+    const user = isGroup ? groupContext(db, j) : db.user(j.uid),
+      tg = inTopic(this.tg, user.thread),
+      target = isGroup ? { db, env, tg, uploads: this.uploads } : this,
       t = local(user.lang);
     const check = () => {
       if (
-        db.user(j.uid)?.status !== "active" ||
+        (!isGroup && db.user(j.uid)?.status !== "active") ||
         db.one("SELECT status FROM jobs WHERE id=?", j.id)?.status !== "running"
       )
         throw Error("CANCELLED");
+      if (
+        isGroup &&
+        (!user.owner ||
+          group(db, j.uid)?.status !== "active" ||
+          db.user(user.owner)?.status === "blocked")
+      )
+        throw Error("OFF");
       if (!permitted(db.prefs(), j.mode)) throw Error("OFF");
       if (Date.now() - j.started > 450000) throw Error("TIMEOUT");
     };
@@ -251,9 +287,11 @@ export class Studio {
               "در حال پردازش… می‌توانی گفت‌وگو را ببندی.",
               "Working… You can close this chat.",
             ),
-          [[b(t("لغو", "Cancel"), "cancel:" + j.id, "danger")]],
+          isGroup
+            ? groupCancel(j.id)
+            : [[b(t("لغو", "Cancel"), "cancel:" + j.id, "danger")]],
         );
-      const rows = resultRows({ ...j, lang: user.lang });
+      const rows = isGroup ? [] : resultRows({ ...j, lang: user.lang });
       if (j.mode === "probe" && j.format === "catalog") {
         if (j.uid !== this.admin) throw Error("OFF");
         const checks = await checkCatalog(env, true);
@@ -332,8 +370,8 @@ export class Studio {
         tokens = r.tokens;
       } else if (["sub", "translate", "generate"].includes(j.mode)) {
         result = pendingText
-          ? await continueText(this, j, user, check, pendingText)
-          : await deliver(this, j, user, check, rows);
+          ? await continueText(target, j, user, check, pendingText)
+          : await deliver(target, j, user, check, rows);
         if (!result) return;
       } else {
         const r = await analyze(
@@ -387,7 +425,14 @@ export class Studio {
           "SELECT progress FROM jobs WHERE id=?",
           j.id,
         )?.progress;
-        await tg.page(j.uid, text, controls, mid || undefined).catch(() => {});
+        await tg
+          .page(
+            j.uid,
+            text,
+            isGroup ? groupCancel(j.id) : controls,
+            mid || undefined,
+          )
+          .catch(() => {});
         return;
       }
       db.finish(j.id, "failed", code);
@@ -428,7 +473,7 @@ export class Studio {
         .page(
           j.uid,
           "#" + j.id + "  ·  " + failure(code, user.lang),
-          rows,
+          isGroup ? [] : rows,
           id || undefined,
         )
         .catch(() => {});
