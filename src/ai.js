@@ -172,6 +172,8 @@ export async function runModel(env, order, parts, limit, options = {}) {
           ? order.length === 1
             ? 55000
             : 28000
+          : model === "flash38"
+            ? 55000
           : model === "lite"
             ? 27000
             : 35000,
@@ -339,7 +341,6 @@ export async function speechCaptions(env, id, lang, settings) {
   return { lang, generated: true, model: r.model, lines };
 }
 
-// Pin each admin check to exactly one key and one model. No automatic fallback.
 async function inventory(key) {
   const names = new Set();
   const url = new URL("https://generativelanguage.googleapis.com/v1beta/models");
@@ -347,7 +348,7 @@ async function inventory(key) {
   for (let page = 0; page < 4; page++) {
     const r = await fetch(url.href, {
       headers: { "x-goog-api-key": key }, redirect: "error",
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(60000),
     });
     if (!r.ok) return "HTTP_" + r.status;
     const body = await r.json();
@@ -361,14 +362,23 @@ async function inventory(key) {
   return "PARTIAL " + [...names].sort().join(" · ");
 }
 
+// Pin each admin check to exactly one key and one model. No automatic fallback.
 export async function probeKeys(env, model, check) {
+  const keys = getKeys(env);
+  const width = model === "flash38" ? 3 : 1;
   const results = [];
-  for (const [index, key] of getKeys(env).entries()) {
+  for (let i = 0; i < keys.length; i += width) {
+    const batch = keys.slice(i, i + width);
+    results.push(...await Promise.all(batch.map((key, j) => probe(key, i + j))));
+  }
+  return results;
+
+  async function probe(key, index) {
     check();
     const label = keyLabel(key);
     const catalog = model === "flash38"
-      ? await inventory(key).catch(() => "UNAVAILABLE") : "";
-    check();
+      ? inventory(key).catch(e => ["AbortError", "TimeoutError"].includes(e.name)
+          ? "TIMEOUT" : "UNAVAILABLE") : "";
     let details = "";
     const start = Date.now();
     let status = "OK",
@@ -379,7 +389,7 @@ export async function probeKeys(env, model, check) {
         model,
         [{ text: "Reply with exactly OK." }],
         512,
-        40000,
+        model === "flash38" ? 90000 : 40000,
       );
       tokens = answer.tokens;
       if (model === "flash38") {
@@ -398,16 +408,16 @@ export async function probeKeys(env, model, check) {
         : "TIMEOUT";
     }
     statusOf(env.aiStore, model, index + 1, status);
-    results.push({
+    const ms = Date.now() - start;
+    return {
       number: index + 1,
-      catalog, details,
+      catalog: await catalog, details,
       label,
       status,
       tokens,
-      ms: Date.now() - start,
-    });
+      ms,
+    };
   }
-  return results;
 }
 
 export function keyLabel(key) {
