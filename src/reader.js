@@ -42,13 +42,16 @@ function* paragraphs(cues) {
   if (body) yield { start, body };
 }
 export function saveText(db, job, part, cues) {
-  // Leave room for title, numbering, timestamps and paragraph breaks within
-  // Telegram's 32,768-character / 500-block limits.
+  writeBlocks(db, job, part, paragraphs(cues));
+}
+
+// Keep each part short enough to read inline and to retry as one plain message.
+function writeBlocks(db, job, part, blocks) {
   const pages = [[]];
   let used = 0;
-  for (const p of paragraphs(cues)) {
+  for (const p of blocks) {
     const cost = p.body.length + 24;
-    if (used + cost > 32000 || pages.at(-1).length >= 190) {
+    if (used + cost > 3650 || pages.at(-1).length >= 35) {
       pages.push([]);
       used = 0;
     }
@@ -56,14 +59,38 @@ export function saveText(db, job, part, cues) {
     used += cost;
   }
   pages.forEach((blocks, n) =>
-    db.writePages(pageKey(job, part, n), { blocks, total: pages.length }),
+    db.writePages(pageKey(job, part, n), {
+      blocks,
+      total: pages.length,
+      version: 2,
+    }),
   );
 }
 
 // Upgrade references created before the reader without another provider call.
 export async function restoreText(studio, job, file) {
   const { db, env } = studio;
-  if (db.readPages(pageKey(job, 0, 0))) return;
+  let ready = true;
+  for (let i = 0; i < file.ids.length; i++) {
+    const first = db.readPages(pageKey(job, i, 0));
+    if (!first) {
+      ready = false;
+      break;
+    }
+    if (first.version === 2) continue;
+    const blocks = [];
+    for (let n = 0; n < first.total; n++) {
+      const cached = n === 0 ? first : db.readPages(pageKey(job, i, n));
+      if (!cached) {
+        ready = false;
+        break;
+      }
+      blocks.push(...cached.blocks);
+    }
+    if (!ready) break;
+    writeBlocks(db, job, i, blocks);
+  }
+  if (ready) return;
   const type =
     { generated: "speech", translation: "translated" }[file.kind] || "track";
   const key = ["v3", type, job.video, job.lang].join(":");
@@ -91,7 +118,17 @@ export function withText(db, job, part, header, rows, lang) {
   };
 }
 
-export async function sendText(tg, job, part, lang, n, page, reply, chunk = 0) {
+export async function sendText(
+  tg,
+  job,
+  part,
+  lang,
+  n,
+  page,
+  reply,
+  chunk = 0,
+  automatic = false,
+) {
   const t = local(lang);
   const { total, blocks } = page;
   const base = {
@@ -107,7 +144,7 @@ export async function sendText(tg, job, part, lang, n, page, reply, chunk = 0) {
       : {}),
   };
   const nav = (next, section = 0) =>
-    next < total
+    !automatic && next < total
       ? {
           reply_markup: keyboard([
             [
@@ -121,9 +158,18 @@ export async function sendText(tg, job, part, lang, n, page, reply, chunk = 0) {
           ]),
         }
       : {};
+  const number =
+    total > 1
+      ? local(job.lang)(
+          "بخش " +
+            (n + 1).toLocaleString("fa-IR") +
+            " از " +
+            total.toLocaleString("fa-IR"),
+          "Part " + (n + 1) + " of " + total,
+        )
+      : "";
   if (!chunk) {
-    const header =
-      esc(job.title) + (total > 1 ? "  ·  " + (n + 1) + "/" + total : "");
+    const header = number || esc(job.title);
     const html =
       "<h2>" +
       header +
@@ -161,7 +207,7 @@ export async function sendText(tg, job, part, lang, n, page, reply, chunk = 0) {
   return tg.call("sendMessage", {
     ...base,
     ...(chunk + 1 < texts.length ? nav(n, chunk + 1) : nav(n + 1)),
-    text: texts[chunk],
+    text: (number ? number + "\n\n" : "") + texts[chunk],
     link_preview_options: { is_disabled: true },
   });
 }
@@ -182,4 +228,51 @@ export async function readMore(c, id, part, n, chunk) {
       ),
     );
   return sendText(tg, job, part, user.lang, n, page, undefined, chunk);
+}
+
+// Resume from the last delivered page after an alarm, even across Worker restarts.
+export async function continueText(studio, job, user, check, state) {
+  const { db, tg } = studio;
+  const item = state.parts[0];
+  const page = db.readPages(pageKey(job, item.part, state.next));
+  if (!page) throw Error("SUB_FORMAT");
+  check();
+  try {
+    await sendText(
+      tg,
+      job,
+      item.part,
+      user.lang,
+      state.next,
+      page,
+      item.reply,
+      0,
+      true,
+    );
+  } catch (e) {
+    if (
+      ["TG_429", "TG_NETWORK", "TG_500", "TG_502", "TG_503", "TG_504"].includes(
+        e.message,
+      ) &&
+      state.retries < 3
+    ) {
+      state.retries++;
+      db.queueText(
+        job.id,
+        state,
+        Math.max(e.retryMs || 0, 2000 * 2 ** state.retries),
+      );
+      return;
+    }
+    throw e;
+  }
+  check();
+  state.retries = 0;
+  state.next++;
+  if (state.next >= page.total) {
+    state.parts.shift();
+    state.next = 0;
+  }
+  if (!state.parts.length) return state.result;
+  db.queueText(job.id, state);
 }

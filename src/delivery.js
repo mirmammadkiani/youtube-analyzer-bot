@@ -1,10 +1,4 @@
-import {
-  fileKey,
-  restoreText,
-  saveText,
-  withText,
-  sendText,
-} from "./reader.js";
+import { fileKey, restoreText, saveText, withText } from "./reader.js";
 import { exportParts, generateCaptions, subtitle } from "./subtitles.js";
 import { local } from "./telegram.js";
 
@@ -40,6 +34,7 @@ export async function deliver(studio, job, user, check, rows) {
     await uploads.get(key).catch(() => {});
     check();
   }
+  const pending = [];
   const sendPart = async (kind, i, total, send) => {
     const preview = withText(
       db,
@@ -51,20 +46,7 @@ export async function deliver(studio, job, user, check, rows) {
     );
     check();
     const sent = await send(preview.caption, preview.rows);
-    if (preview.page) {
-      check();
-      // The document has already arrived. A failed follow-up can be reopened
-      // from its Read transcript button without resending the document.
-      await sendText(
-        tg,
-        job,
-        i,
-        user.lang,
-        0,
-        preview.page,
-        sent?.message_id,
-      ).catch(() => {});
-    }
+    if (preview.page) pending.push({ part: i, reply: sent?.message_id });
     return sent;
   };
   const work = async () => {
@@ -136,7 +118,10 @@ export async function deliver(studio, job, user, check, rows) {
   const operation = work();
   uploads.set(key, operation);
   try {
-    return await operation;
+    const result = await operation;
+    check();
+    if (!pending.length) return result;
+    db.queueText(job.id, { parts: pending, result, next: 0, retries: 0 });
   } finally {
     uploads.delete(key);
   }

@@ -19,14 +19,37 @@ export const local = (lang) => (fa, en) => (lang === "en" ? en : fa);
 export const count = (n, lang = "fa") =>
   Number(n).toLocaleString(lang === "fa" ? "fa-IR" : "en-US");
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
-export const commands = [
-  { command: "start", description: "خانه · Home" },
-  { command: "library", description: "ویدیوهای ذخیره‌شده · Saved videos" },
-  { command: "jobs", description: "درخواست‌ها · My requests" },
-  { command: "settings", description: "زبان و تنظیمات · Language" },
-  { command: "help", description: "راهنما و پشتیبانی · Help" },
-  { command: "cancel", description: "لغو · Cancel" },
-];
+export function commands(lang = "fa", admin = false) {
+  const t = local(lang);
+  return [
+    { command: "start", description: t("خانه", "Home") },
+    {
+      command: "library",
+      description: t("ویدیوهای ذخیره‌شده", "Saved videos"),
+    },
+    {
+      command: "jobs",
+      description: t("پیگیری و لغو درخواست‌ها", "Track or cancel requests"),
+    },
+    {
+      command: "settings",
+      description: t("زبان و تنظیمات", "Language and settings"),
+    },
+    {
+      command: "help",
+      description: t("راهنما و پشتیبانی", "Help and support"),
+    },
+    { command: "cancel", description: t("بازگشت به خانه", "Return home") },
+    ...(admin
+      ? [
+          {
+            command: "admin",
+            description: t("مدیریت استودیو", "Studio administration"),
+          },
+        ]
+      : []),
+  ];
+}
 
 export function renderArticle(job, result) {
   const lang = job.lang,
@@ -113,7 +136,13 @@ export class Telegram {
       await pause(data.parameters.retry_after * 1000 + 200);
       return this.call(method, body, false);
     }
-    throw Error("TG_" + (data.error_code || res.status));
+    const error = Error("TG_" + (data.error_code || res.status));
+    if (
+      data.error_code === 429 &&
+      Number.isFinite(data.parameters?.retry_after)
+    )
+      error.retryMs = data.parameters.retry_after * 1000 + 300;
+    throw error;
   }
   async page(chat, text, rows = [], messageId, preview) {
     const payload = {

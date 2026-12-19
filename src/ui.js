@@ -1,5 +1,5 @@
 import { readMore } from "./reader.js";
-import { b, esc, link, local, count } from "./telegram.js";
+import { b, esc, link, local, count, commands } from "./telegram.js";
 import { valid, parseLinks, metadata, collection, watch } from "./youtube.js";
 import { manage } from "./admin.js";
 import { tasks } from "./ai.js";
@@ -138,6 +138,12 @@ export async function route(c, update) {
     db.state(u.id);
     db.q("UPDATE users SET lang=? WHERE id=?", id, u.id);
     c.user = db.user(u.id);
+    await tg
+      .call("setMyCommands", {
+        scope: { type: "chat", chat_id: u.id },
+        commands: commands(id, admin),
+      })
+      .catch(() => {});
     return route(c, { callback_query: { data: "home" } });
   }
   if (!admin && u.status !== "active") {
@@ -226,8 +232,8 @@ export async function route(c, update) {
   if (a === "help")
     return page(
       t(
-        "<b>راهنمای استودیو</b>\n\nلینک ویدیوی عمومی، Shorts یا فهرست پخش را بفرست. برای لینک زمان‌دار، کل ویدیو بررسی می‌شود.\n\n<b>SRT</b> برای پخش‌کننده، <b>VTT</b> برای وب و <b>TXT</b> برای خواندن است.\n\nتحلیل و ترجمه با Gemini انجام می‌شود و ممکن است خطا داشته باشد.",
-        "<b>Studio guide</b>\n\nSend a public YouTube video, Short or playlist. Timestamps in links still open the entire video.\n\n<b>SRT</b> for players, <b>VTT</b> for web, <b>TXT</b> for reading.\n\nGemini analysis and translations may contain errors.",
+        "<b>راهنمای استودیو</b>\n\n<b>۱. ویدیو را انتخاب کن</b>\nلینک ویدیوی عمومی، ویدیوی کوتاه یا فهرست پخش یوتیوب را بفرست. اگر لینک زمان شروع دارد، باز هم کل ویدیو بررسی می‌شود.\n\n<b>۲. زیرنویس بگیر</b>\nابتدا قالب فایل و سپس زبان را انتخاب کن.\n\nبرای پخش‌کنندهٔ ویدیو  ·  <code>\u2066SRT\u2069</code>\nبرای وب  ·  <code>\u2066VTT\u2069</code>\nبرای خواندن متن  ·  <code>\u2066TXT\u2069</code>\n\nمتن کوتاه زیر فایل می‌آید. متن بلند را خودکار در چند پیام شماره‌دار می‌فرستم. برای رفتن به هر بخش، زمان آن را لمس کن.\n\n<b>۳. ویدیو را بررسی کن</b>\nخلاصه، تحلیل کامل یا زمان‌بندی را انتخاب کن. برای پرسیدن سؤال، «پرسش از ویدیو» را بزن.\n\nتحلیل و ترجمهٔ هوش مصنوعی ممکن است خطا داشته باشند.",
+        "<b>Studio guide</b>\n\n<b>1. Choose a video</b>\nSend a public YouTube video, Short or playlist. A timestamp in a link still selects the whole video.\n\n<b>2. Download subtitles</b>\nChoose a format, then a language.\n\n<b>SRT</b> for video players\n<b>VTT</b> for the web\n<b>TXT</b> for reading\n\nShort transcripts appear below the file. Longer transcripts arrive automatically in numbered messages. Tap a timestamp to jump to that moment.\n\n<b>3. Explore the video</b>\nChoose a summary, full analysis or chapters. To ask a question, tap Ask about the video.\n\nAI analysis and translations may contain errors.",
       ),
       [[b(t("پیام به پشتیبانی", "Contact support"), "support")], home],
     );
@@ -414,8 +420,8 @@ export async function route(c, update) {
     ];
     return page(
       t(
-        "<b>زیرنویس یوتیوب</b>\n\nزیرنویس دستی یا خودکار را بگیر. متن کوتاه در کپشن فایل می‌آید. متن بلند را در پیام جداگانه بخوان و با لمس زمان‌ها به همان بخش ویدیو برو. اگر زبان انتخابی موجود نباشد، قبل از ترجمه از تو می‌پرسم.\n\n<blockquote>اول یوتیوب را بررسی می‌کنم. در صورت نیاز، فقط لینک عمومی و زبان به TranscribeYouTube یا FreeTranscriptAPI می‌رسد.</blockquote>\n\nقالب فایل را انتخاب کن.",
-        "<b>YouTube subtitles</b>\n\nDownload manual or automatic captions. Short transcripts fit in the file caption. Longer ones arrive as a separate message with tappable timestamps. If unavailable, you can choose translation separately.\n\n<blockquote>YouTube first. If needed, only the public link and language go to TranscribeYouTube or FreeTranscriptAPI.</blockquote>\n\nChoose a file type.",
+        "<b>زیرنویس یوتیوب</b>\n\nزیرنویس دستی یا خودکار را بگیر. متن کوتاه در کپشن فایل می‌آید. متن بلند را در پیام‌های شماره‌دار می‌فرستم. با لمس زمان‌ها به همان بخش ویدیو برو. اگر زبان انتخابی موجود نباشد، قبل از ترجمه از تو می‌پرسم.\n\n<blockquote>اول یوتیوب را بررسی می‌کنم. در صورت نیاز، فقط لینک عمومی و زبان به TranscribeYouTube یا FreeTranscriptAPI می‌رسد.</blockquote>\n\nقالب فایل را انتخاب کن.",
+        "<b>YouTube subtitles</b>\n\nDownload manual or automatic captions. Short transcripts fit in the file caption. Longer ones arrive automatically in numbered messages with tappable timestamps. If unavailable, you can choose translation separately.\n\n<blockquote>YouTube first. If needed, only the public link and language go to TranscribeYouTube or FreeTranscriptAPI.</blockquote>\n\nChoose a file type.",
       ),
       [
         ["srt", "vtt", "txt"].map((x) =>

@@ -52,6 +52,11 @@ export class Store {
         END;
       CREATE TABLE IF NOT EXISTS deferred (job INTEGER PRIMARY KEY,due INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS waiting ON deferred(due);
+      CREATE TABLE IF NOT EXISTS text_delivery (job INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+      CREATE TRIGGER IF NOT EXISTS close_text_delivery AFTER UPDATE OF status ON jobs
+        WHEN NEW.status IN ('done','cancelled','failed') BEGIN
+          DELETE FROM text_delivery WHERE job=NEW.id;
+        END;
       CREATE TABLE IF NOT EXISTS reading (ref TEXT PRIMARY KEY, expires INTEGER NOT NULL, payload TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS reading_expiry ON reading(expires);
       CREATE TABLE IF NOT EXISTS documents (ref TEXT PRIMARY KEY, expires INTEGER NOT NULL, payload TEXT NOT NULL);
@@ -276,6 +281,27 @@ export class Store {
   dropFile(key) {
     this.q("DELETE FROM documents WHERE ref=?", key);
   }
+  textDelivery(id) {
+    const row = this.one("SELECT payload FROM text_delivery WHERE job=?", id);
+    return row ? JSON.parse(row.payload) : null;
+  }
+  queueText(id, state, delay = 1250) {
+    const updated = this.one(
+      "UPDATE jobs SET status='queued',result='TEXT_PENDING',tries=0 WHERE id=? AND status='running' RETURNING id",
+      id,
+    );
+    if (!updated) return;
+    this.q(
+      "INSERT OR REPLACE INTO text_delivery VALUES (?,?)",
+      id,
+      JSON.stringify(state),
+    );
+    this.q(
+      "INSERT OR REPLACE INTO deferred VALUES (?,?)",
+      id,
+      Date.now() + delay,
+    );
+  }
   wait(job, until) {
     const due = Math.max(Date.now() + 30000, until);
     const changed = this.one(
@@ -288,17 +314,17 @@ export class Store {
   }
   nextDue() {
     return this.one(
-      "SELECT min(coalesce(d.due,0)) due FROM jobs j LEFT JOIN deferred d ON d.job=j.id WHERE j.status IN ('queued','running')",
+      "SELECT min(coalesce(d.due,0)) due FROM jobs j LEFT JOIN deferred d ON d.job=j.id WHERE j.status IN ('queued','running') AND (j.result='TEXT_PENDING' OR j.status='running' OR j.uid NOT IN (SELECT uid FROM jobs WHERE status='queued' AND result='TEXT_PENDING'))",
     ).due;
   }
   pending() {
     return this.one(
-      "SELECT count(*) n FROM deferred JOIN jobs ON deferred.job=jobs.id WHERE status='queued'",
+      "SELECT count(*) n FROM deferred JOIN jobs ON deferred.job=jobs.id WHERE status='queued' AND result='SUB_LIMIT'",
     ).n;
   }
   claim() {
     const next = this.one(
-      "SELECT * FROM jobs WHERE status='queued' AND id NOT IN (SELECT job FROM deferred WHERE due>?) AND uid NOT IN (SELECT uid FROM jobs WHERE status='running') ORDER BY id LIMIT 1",
+      "SELECT * FROM jobs WHERE status='queued' AND id NOT IN (SELECT job FROM deferred WHERE due>?) AND uid NOT IN (SELECT uid FROM jobs WHERE status='running') AND (result='TEXT_PENDING' OR uid NOT IN (SELECT uid FROM jobs WHERE status='queued' AND result='TEXT_PENDING')) ORDER BY id LIMIT 1",
       Date.now(),
     );
     if (!next) return;

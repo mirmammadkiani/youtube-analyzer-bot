@@ -68,30 +68,44 @@ for (const [id, lang, pattern] of [
   const preview = withText(store, job, 0, id, [], lang);
   assert.ok(preview.caption.length <= 1024);
   let delivery = "caption";
+  const pages = preview.page?.total || 0;
   if (preview.page) {
-    await sendText(
-      {
-        call: async (method, body) => {
-          assert.equal(method, "sendRichMessage");
-          delivery = method;
-          assert.equal(body.rich_message.is_rtl, lang === "fa");
-          assert.ok(pattern.test(body.rich_message.html));
-          assert.ok(
-            body.rich_message.html.replace(/<[^>]+>/g, "").length <= 32768,
-          );
+    const collected = [];
+    for (let i = 0; i < pages; i++) {
+      const page = store.readPages(["sub", id, lang, "srt", 0, i].join("/"));
+      collected.push(...page.blocks.map((b) => b.body));
+      await sendText(
+        {
+          call: async (method, body) => {
+            assert.equal(method, "sendRichMessage");
+            delivery = method;
+            assert.equal(body.rich_message.is_rtl, lang === "fa");
+            assert.ok(!body.reply_markup);
+            assert.ok(
+              body.rich_message.html.replace(/<[^>]+>/g, "").length <= 4000,
+            );
+          },
         },
-      },
-      job,
-      0,
-      lang,
-      0,
-      preview.page,
-      1,
+        job,
+        0,
+        lang,
+        i,
+        page,
+        1,
+        0,
+        true,
+      );
+    }
+    const clean = (x) => x.replace(/\s+/gu, "");
+    assert.ok(
+      clean(collected.join(" ")) === clean(txt),
+      "Transcript mismatch " + id,
     );
   } else assert.ok(pattern.test(preview.caption));
   assert.equal(calls.length, used);
   console.log({
     delivery,
+    pages,
     id,
     lang,
     auto: item.auto,

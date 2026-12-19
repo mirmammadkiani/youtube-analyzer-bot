@@ -278,6 +278,17 @@ async function app(t) {
     await room.alarm();
     while (pending.length) await Promise.all(pending.splice(0));
   };
+  f.textTick = async () => {
+    f.store.q(
+      "UPDATE deferred SET due=0 WHERE job IN (SELECT job FROM text_delivery)",
+    );
+    await f.drain();
+  };
+  f.finishText = async () => {
+    for (let i = 0; i < 100 && f.store.one("SELECT 1 FROM text_delivery"); i++)
+      await f.textTick();
+    assert.ok(!f.store.one("SELECT 1 FROM text_delivery"));
+  };
   return f;
 }
 test("access and webhook verification", async (t) => {
@@ -801,6 +812,7 @@ test("long Persian captions arrive as RTL rich text with safe links, even for pr
   f.store.writeFile("sub/" + id + "/fa/vtt", { ids: ["oldref"], kind: "auto" });
   await f.run("file:" + id + ":fa:vtt");
   await f.drain();
+  await f.finishText();
   const doc = f.calls.find((c) => c.document);
   assert.equal(doc.document, "oldref");
   assert.ok(doc.caption.length <= 1024);
@@ -822,19 +834,27 @@ test("very long reader has lossless, owner-only pages within Telegram limits", a
   await f.run("file:" + id + ":en:txt");
   await f.drain();
   const messages = () => f.calls.filter((c) => c.rich_message);
-  const next = () =>
-    messages().at(-1).reply_markup?.inline_keyboard[0][0].callback_data;
-  assert.equal(messages().length, 1);
-  assert.ok(next().startsWith("read:"));
-  await f.run(next(), 1);
-  assert.equal(messages().length, 1);
-  while (next() && messages().length < 5) await f.run(next());
-  assert.equal(messages().length, 3);
-  assert.equal(next(), undefined);
+  const btn = JSON.parse(f.calls.find((c) => c.document).reply_markup)
+    .inline_keyboard[0][0].callback_data;
+  assert.equal(messages().length, 0);
+  await f.finishText();
+  const total = messages().length;
+  assert.ok(total > 20);
+  assert.equal(f.calls.filter((c) => c.document).length, 1);
+  assert.equal(f.store.one("SELECT status FROM jobs").status, "done");
+  await f.run(btn, 1);
+  assert.equal(messages().length, total);
+  assert.ok(
+    messages().every(
+      (m, i) =>
+        m.rich_message.html.includes("Part " + (i + 1) + " of " + total) &&
+        !m.reply_markup,
+    ),
+  );
   let length = 0;
   for (const msg of messages()) {
     const html = msg.rich_message.html;
-    assert.ok(html.replace(/<[^>]+>/g, "").length <= 32768);
+    assert.ok(html.replace(/<[^>]+>/g, "").length <= 4000);
     assert.ok(html.isWellFormed());
     assert.equal(msg.rich_message.is_rtl, false);
     length += html.match(/🎬/gu).length;
@@ -853,9 +873,8 @@ test("rejected rich messages fall back to bounded, plain continuation messages",
   await f.drain();
   const pages = () =>
     f.calls.filter((c) => c.method === "sendMessage" && c.text.includes("🎬"));
-  const next = () =>
-    pages().at(-1)?.reply_markup?.inline_keyboard[0][0].callback_data;
-  while (next() && pages().length < 6) await f.run(next());
+  await f.finishText();
+  assert.ok(pages().length >= 3);
   assert.ok(
     pages().every(
       (p) => p.text.length <= 4096 && !p.parse_mode && p.text.isWellFormed(),
@@ -869,4 +888,81 @@ test("rejected rich messages fall back to bounded, plain continuation messages",
     1000,
   );
   assert.equal(f.store.one("SELECT status FROM jobs").status, "done");
+});
+test("legacy long messages are repaginated and can be cancelled between sends", async (t) => {
+  const f = await app(t);
+  const key = "sub/" + id + "/fa/srt";
+  f.store.writeFile(key, { ids: ["oldref"], kind: "auto" });
+  f.store.writePages(key + "/0/0", {
+    total: 1,
+    blocks: Array.from({ length: 45 }, (_, i) => ({
+      start: i * 15000,
+      body: "آزمایش ".repeat(45),
+    })),
+  });
+  await f.run("file:" + id + ":fa:srt");
+  await f.drain();
+  assert.equal(f.store.pending(), 0);
+  assert.ok(f.store.readPages(key + "/0/0").total > 2);
+  await f.textTick();
+  await f.run("cancel:1");
+  await f.finishText();
+  assert.equal(f.calls.filter((c) => c.rich_message).length, 1);
+  assert.equal(f.store.one("SELECT status FROM jobs").status, "cancelled");
+  assert.equal(f.probes.length, 0);
+});
+test("Telegram throttling resumes from the unsent part without resending the file", async (t) => {
+  const f = await app(t);
+  f.track = {
+    language: "en",
+    transcript: [{ start: 0, duration: 20, text: "test ".repeat(2400) }],
+  };
+  await f.run("file:" + id + ":en:srt");
+  await f.drain();
+  await f.textTick();
+  const call = f.room.tg.call.bind(f.room.tg);
+  let limited = true;
+  f.room.tg.call = async (method, ...args) => {
+    if (method === "sendRichMessage" && limited) {
+      limited = false;
+      throw Object.assign(Error("TG_429"), { retryMs: 45000 });
+    }
+    return call(method, ...args);
+  };
+  await f.textTick();
+  assert.ok(f.store.nextDue() > Date.now() + 40000);
+  assert.equal(f.store.textDelivery(1).next, 1);
+  await f.finishText();
+  assert.equal(f.calls.filter((c) => c.document).length, 1);
+  assert.equal(
+    f.calls
+      .filter((c) => c.rich_message)
+      .map((m) => m.rich_message.html)
+      .join("")
+      .match(/test/g).length,
+    2400,
+  );
+});
+test("localized help, commands and menu descriptions stay separate", async (t) => {
+  const f = await app(t);
+  await f.run({ text: "/help" });
+  assert.match(f.last().text, /راهنمای استودیو/);
+  assert.doesNotMatch(f.last().text, /Shorts|Gemini|Studio/);
+  assert.match(f.last().text, /\u2066SRT\u2069/);
+  await f.run("lang:en");
+  await f.run("help");
+  assert.match(f.last().text, /Studio guide/);
+  assert.doesNotMatch(f.last().text, /[آ-ی]/);
+  await f.run("admSync", 1);
+  const menus = f.calls.filter((c) => c.method === "setMyCommands");
+  assert.ok(menus.some((c) => c.language_code === "en"));
+  assert.ok(menus.some((c) => c.language_code === ""));
+  for (const menu of menus) {
+    const labels = menu.commands.map((c) => c.description).join("");
+    assert.ok(!(/[آ-ی]/.test(labels) && /[a-zA-Z]/.test(labels)));
+    assert.equal(
+      menu.commands.some((c) => c.command === "admin"),
+      menu.scope?.chat_id === 1,
+    );
+  }
 });

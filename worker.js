@@ -1,3 +1,4 @@
+import { continueText } from "./src/reader.js";
 import { flush } from "./src/reports.js";
 import { checkCatalog } from "./src/ai.js";
 import { Store } from "./src/store.js";
@@ -73,29 +74,28 @@ export class Studio {
     });
   }
   async sync() {
-    const setup = [
-      ["setMyCommands", { commands }],
-      [
-        "setMyCommands",
-        {
-          scope: { type: "chat", chat_id: this.admin },
-          commands: [
-            ...commands,
-            { command: "admin", description: "مدیریت استودیو" },
-          ],
-        },
-      ],
-      ["setChatMenuButton", { menu_button: { type: "commands" } }],
-      [
-        "setMyShortDescription",
-        {
-          short_description:
-            "زیرنویس فارسی و انگلیسی، خلاصه و پرسش از ویدیوهای یوتیوب · YouTube subtitles & chapters",
-        },
-      ],
-    ];
-    for (const [method, body] of setup) await this.tg.call(method, body);
-    this.db.set("menu2", true);
+    for (const lang of ["fa", "en"]) {
+      const language_code = lang === "en" ? "en" : "";
+      await this.tg.call("setMyCommands", {
+        language_code,
+        commands: commands(lang),
+      });
+      await this.tg.call("setMyShortDescription", {
+        language_code,
+        short_description:
+          lang === "fa"
+            ? "دریافت زیرنویس فارسی و انگلیسی، خلاصه و فصل‌بندی ویدیوهای یوتیوب"
+            : "Download Persian and English subtitles, summaries and chapters for YouTube videos.",
+      });
+    }
+    await this.tg.call("setMyCommands", {
+      scope: { type: "chat", chat_id: this.admin },
+      commands: commands(this.db.user(this.admin)?.lang, true),
+    });
+    await this.tg.call("setChatMenuButton", {
+      menu_button: { type: "commands" },
+    });
+    this.db.set("menu3", true);
   }
   async wake() {
     const alarm = await this.ctx.storage.getAlarm();
@@ -114,7 +114,7 @@ export class Studio {
       db.prune();
       await checkCatalog(this.env).catch(() => {});
       await flush(this);
-      if (!db.get("menu2")) await this.sync().catch(() => {});
+      if (!db.get("menu3")) await this.sync().catch(() => {});
       if (
         db.one("SELECT 1 FROM jobs WHERE status IN ('queued','running')") ||
         db.one("SELECT 1 FROM notices WHERE status='active'")
@@ -237,20 +237,22 @@ export class Studio {
     try {
       check();
       const action = modeName(j.mode, user.lang);
-      await progress(
-        "◐  <b>" +
-          action +
-          "</b>   ·   #" +
-          j.id +
-          "\n" +
-          esc(j.title) +
-          "\n\n" +
-          t(
-            "در حال پردازش… می‌توانی گفت‌وگو را ببندی.",
-            "Working… You can close this chat.",
-          ),
-        [[b(t("لغو", "Cancel"), "cancel:" + j.id, "danger")]],
-      );
+      const pendingText = db.textDelivery(j.id);
+      if (!pendingText)
+        await progress(
+          "◐  <b>" +
+            action +
+            "</b>   ·   #" +
+            j.id +
+            "\n" +
+            esc(j.title) +
+            "\n\n" +
+            t(
+              "در حال پردازش… می‌توانی گفت‌وگو را ببندی.",
+              "Working… You can close this chat.",
+            ),
+          [[b(t("لغو", "Cancel"), "cancel:" + j.id, "danger")]],
+        );
       const rows = resultRows({ ...j, lang: user.lang });
       if (j.mode === "probe" && j.format === "catalog") {
         if (j.uid !== this.admin) throw Error("OFF");
@@ -329,7 +331,10 @@ export class Studio {
         result = r.model;
         tokens = r.tokens;
       } else if (["sub", "translate", "generate"].includes(j.mode)) {
-        result = await deliver(this, j, user, check, rows);
+        result = pendingText
+          ? await continueText(this, j, user, check, pendingText)
+          : await deliver(this, j, user, check, rows);
+        if (!result) return;
       } else {
         const r = await analyze(
           env,
