@@ -492,6 +492,10 @@ test("slow primary uses lite, successful result cached, legacy client receives H
   f.noRich = f.failPrimary = true;
   await f.run("an:" + id + ":quick");
   await f.drain();
+  const retries = f.calls.filter(c => c.text?.includes("دارم دوباره تلاش می‌کنم"));
+  assert.equal(retries.length, 1);
+  assert.equal(retries[0].method, "editMessageText");
+  assert.doesNotMatch(retries[0].text, /امتحان کن|درخواست بدی/);
   assert.equal(f.api.length, 2);
   assert.ok(f.calls.some((x) => x.text?.includes("Flash Lite")));
   await f.run("an:" + id + ":quick");

@@ -17,12 +17,12 @@ export function failure(code, lang) {
         "The model stopped early. Try a shorter video.",
       ),
       BUSY: t(
-        "صف پر است. بعد از پایان یکی از درخواست‌ها دوباره امتحان کن.",
-        "Queue full. Try again after a request finishes.",
+        "صف پره و این درخواست ثبت نشد. با پایان یکی از درخواست‌ها جا باز می‌شه.",
+        "The queue is full. This request wasn’t added. A slot opens when another request finishes.",
       ),
       LIMIT: t(
-        "سهمیه امروز تمام شد. فردا دوباره امتحان کن.",
-        "Daily limit reached. Try again tomorrow.",
+        "سهمیهٔ امروزت تموم شده. فردا دوباره شارژ می‌شه.",
+        "You’ve reached your daily limit. It resets tomorrow.",
       ),
       DUPLICATE: t(
         "همین درخواست در صف است. وضعیتش را در درخواست‌ها ببین.",
@@ -37,12 +37,12 @@ export function failure(code, lang) {
         "No captions found. Try another video.",
       ),
       SUB_LIMIT: t(
-        "سقف سرویس زیرنویس پر شده. فایل‌های ذخیره‌شده در دسترس‌اند. بعداً دوباره امتحان کن.",
-        "Caption service limit reached. Cached files remain available. Try later.",
+        "سهمیهٔ سرویس زیرنویس تموم شده. فایل‌های ذخیره‌شده هنوز در دسترسن.",
+        "Caption service limit reached. Cached files remain available.",
       ),
       SUB_SERVICE: t(
-        "دریافت زیرنویس کامل نشد. دوباره امتحان کن.",
-        "Caption service unavailable. Please retry.",
+        "نتونستم زیرنویس رو کامل دریافت کنم.",
+        "I couldn’t retrieve the full subtitles.",
       ),
       TRANSLATION: t(
         "ترجمه با زمان‌بندی تطبیق نداشت. نسخه اصلی را دریافت کن.",
@@ -53,8 +53,12 @@ export function failure(code, lang) {
         "The model could not answer. Try another video.",
       ),
       HTTP_429: t(
-        "سرویس هوش مصنوعی به سقف مصرف رسیده. کمی بعد امتحان کن.",
-        "AI rate limit reached. Please try later.",
+        "سهمیهٔ هوش مصنوعی فعلاً تموم شده.",
+        "AI rate limit reached.",
+      ),
+      TIMEOUT: t(
+        "توی زمان در نظر گرفته‌شده پاسخی نگرفتم. پردازش این درخواست متوقف شد.",
+        "No response arrived in time. Processing has stopped.",
       ),
       CANCELLED: t("درخواست لغو شد.", "Request cancelled."),
       OFF: t(
@@ -63,8 +67,8 @@ export function failure(code, lang) {
       ),
     }[code] ||
     t(
-      "درخواست کامل نشد. عمومی بودن ویدیو را بررسی کن و دوباره امتحان کن.",
-      "Request incomplete. Check that the video is public and try again.",
+      "نتونستم این درخواست رو کامل کنم.",
+      "I couldn’t complete this request.",
     )
   );
 }

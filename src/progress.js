@@ -5,6 +5,7 @@ export function trackJob({ job, lang, action, rows, tg, check, messageId }) {
   const t = local(lang);
   const controller = new AbortController();
   let stopped = false, timer, editing, retryAt = 0;
+  const retrying = t("دارم دوباره تلاش می‌کنم", "I’m trying again");
   let stage = ["sub", "translate", "generate"].includes(job.mode)
     ? t("در حال آماده‌سازی زیرنویس", "Preparing subtitles")
     : t("در حال آماده‌سازی درخواست", "Preparing your request");
@@ -27,23 +28,29 @@ export function trackJob({ job, lang, action, rows, tg, check, messageId }) {
       "\n" + esc(job.title) + "\n\n" + stage + "…\n" +
       t("زمان سپری‌شده", "Elapsed") + "  <code>" +
       time.replace(/\d/g, d => count(Number(d), lang)) + "</code>\n" +
-      t("لازم نیست دوباره درخواست بدی. نتیجه همین‌جا میاد.",
-        "No need to submit again. Your result will appear here.");
+      t("نتیجه رو همین‌جا برات می‌فرستم.",
+        "I’ll send the result here.");
     editing = tg.call("editMessageText", {
       chat_id: job.uid, message_id: id, text, parse_mode: "HTML",
       reply_markup: { inline_keyboard: rows },
       link_preview_options: { is_disabled: true },
     }, false).catch(e => {
       if (e.retryMs) retryAt = Date.now() + e.retryMs;
-    }).finally(schedule);
+    }).finally(() => {
+      editing = undefined;
+      schedule();
+    });
   }
   schedule();
   return {
     signal: controller.signal,
     attempt(fallback) {
-      stage = fallback
-        ? t("در حال تلاش با گزینهٔ جایگزین", "Trying an alternative")
-        : t("منتظر پاسخ هوش مصنوعی", "Waiting for the AI response");
+      const announce = fallback && stage !== retrying;
+      stage = fallback ? retrying : t("منتظر پاسخ هوش مصنوعی", "Waiting for the AI response");
+      if (announce && !stopped && !editing) {
+        clearTimeout(timer);
+        tick();
+      }
     },
     sending() {
       stage = t("در حال ارسال نتیجه", "Sending your result");

@@ -440,8 +440,8 @@ export class Studio {
         if (!due) return;
         const text =
           t(
-            "سهمیه رایگان فعلاً پر است. تلاش بعدی به وقت تهران ",
-            "Free quota reached. Next attempt, Tehran time: ",
+            "سهمیهٔ رایگان فعلاً تموم شده. درخواستت توی صفه و خودم دوباره تلاش می‌کنم.\nزمان تلاش بعدی به وقت تهران ",
+            "Free quota reached. I’ll retry automatically.\nNext attempt, Tehran time: ",
           ) +
           new Date(due).toLocaleString(user.lang === "fa" ? "fa-IR" : "en-GB", {
             timeZone: "Asia/Tehran",

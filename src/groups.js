@@ -274,7 +274,7 @@ export async function groupRoute(
   if (!permitted(db.prefs(), mode)) return post(failure("OFF", "fa"));
   if (used(db, id) >= g.daily)
     return post(
-      "سهمیهٔ امروز این گروه تمام شده است. فردا به وقت تهران دوباره امتحان کن.",
+      "سهمیهٔ امروز گروه تموم شده. نیمه‌شب به وقت تهران دوباره شارژ می‌شه.",
     );
   let job;
   try {
