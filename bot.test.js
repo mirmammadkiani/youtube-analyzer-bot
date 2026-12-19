@@ -216,6 +216,11 @@ async function app(t) {
     }
     if (u.hostname === "generativelanguage.googleapis.com") {
       if (!opts.body) {
+        if (u.pathname === "/v1beta/models")
+          return Response.json({ models: [
+            { name: "models/gemini-3.8-flash" },
+            { name: "models/<unsafe>" },
+          ] });
         f.catalog ??= [];
         f.catalog.push({
           name: u.pathname.split("/").pop(),
@@ -677,6 +682,27 @@ test("authorization fallback reports correct original key number", async (t) => 
     ["key_A", "key_B"],
   );
 });
+test("3.8 inventory and generation stay private, pinned and independent of selection", async (t) => {
+  const f = await app(t);
+  f.env.GEMINI_KEYS = "key_A,key_B,key_C";
+  f.reject = "key_B";
+  await f.run("admProbe38", 2);
+  await f.drain();
+  assert.equal(f.api.length, 0);
+  await f.run("admProbe38", 1);
+  await f.drain();
+  assert.deepEqual(f.api.map(a => a.slot), ["key_A", "key_B", "key_C"]);
+  assert.ok(f.api.every(a => a.url.endsWith("gemini-3.8-flash:generateContent")));
+  const list = f.calls.find(c => c.text?.includes("فهرست گوگل"));
+  assert.equal(list.chat_id, 1);
+  assert.match(list.text, /1, 2, 3.*\ngemini-3.8-flash/s);
+  assert.doesNotMatch(list.text, /unsafe|key_/);
+  assert.ok(f.calls.some(c => c.text?.includes("HTTP_403")));
+  assert.equal(f.store.prefs().model, "hydrogen");
+  await f.run("admModel:flash38", 1);
+  assert.equal(f.store.prefs().model, "flash38");
+});
+
 test("admin-only pinned tests report each key once without fallback or full credentials", async (t) => {
   const f = await app(t);
   const keys = ["1234", "abcd", "9810"].map(
@@ -770,7 +796,7 @@ test("catalog monitor rotates without generation, avoids absent model and expire
   assert.equal(f.api.length, 1);
   f.missingModel = false;
   await checkCatalog(env, true);
-  assert.equal(f.catalog.length, 4);
+  assert.equal(f.catalog.length, 5);
   assert.equal(
     (await runModel(env, ["hydrogen", "lite"], [{ text: "ok" }], 512)).model,
     "hydrogen",
@@ -780,7 +806,7 @@ test("catalog monitor rotates without generation, avoids absent model and expire
   await f.run("admNotify:monitor:0:1", 1);
   f.store.set("catalog:next", 0);
   await checkCatalog(env);
-  assert.equal(f.catalog.length, 4);
+  assert.equal(f.catalog.length, 5);
 });
 test("a rejected key is skipped on future requests and all-key Lite test is pinned", async (t) => {
   const f = await app(t);

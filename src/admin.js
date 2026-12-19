@@ -276,6 +276,7 @@ export async function manage(c, data, input = "") {
           ),
         ]),
         [b("وضعیت مدل‌ها و کلیدها", "admHealth")],
+        [b("تست ۳٫۸ و فهرست مدل‌ها · هر کلید یک درخواست", "admProbe38")],
         [b("آزمون همهٔ کلیدها", "admProbeAll", "primary")],
         [
           b("تست کلید بعدی", "admProbe"),
@@ -285,7 +286,7 @@ export async function manage(c, data, input = "") {
     );
   }
   if (
-    ["admProbe", "admProbeAll", "admProbeLite", "admCatalog"].includes(data)
+    ["admProbe38", "admProbe", "admProbeAll", "admProbeLite", "admCatalog"].includes(data)
   ) {
     const existing = db.active(u.id);
     if (existing.length >= 3 || existing.some((x) => x.mode === "probe"))
@@ -298,7 +299,7 @@ export async function manage(c, data, input = "") {
         mode: "probe",
         lang: "fa",
         format:
-          { admProbeAll: "all", admProbeLite: "lite", admCatalog: "catalog" }[
+          { admProbe38: "flash38", admProbeAll: "all", admProbeLite: "lite", admCatalog: "catalog" }[
             data
           ] || "txt",
       },

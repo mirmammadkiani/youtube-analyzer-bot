@@ -313,9 +313,9 @@ export class Studio {
           [[b("وضعیت مدل‌ها", "admHealth")]],
         );
         result = "CATALOG";
-      } else if (j.mode === "probe" && ["all", "lite"].includes(j.format)) {
+      } else if (j.mode === "probe" && ["all", "lite", "flash38"].includes(j.format)) {
         if (j.uid !== this.admin) throw Error("OFF");
-        const model = j.format === "lite" ? "lite" : db.prefs().model;
+        const model = j.format === "all" ? db.prefs().model : j.format;
         const checks = await probeKeys(env, model, check);
         check();
         const lines = checks.map(
@@ -329,7 +329,7 @@ export class Studio {
             x.status +
             " · " +
             x.ms +
-            " ms</code>",
+            " ms</code>" + (x.details ? "\n<code>" + x.details + "</code>" : ""),
         );
         await tg.page(
           this.admin,
@@ -340,6 +340,20 @@ export class Studio {
             "\n\nهر کلید فقط با مدل بالای گزارش بررسی شد. خطای 429 یعنی محدودیت درخواست.",
           [[b("مدل و کلیدها", "admAI")]],
         );
+        if (model === "flash38") {
+          const catalogs = new Map();
+          for (const x of checks) {
+            if (!catalogs.has(x.catalog)) catalogs.set(x.catalog, []);
+            catalogs.get(x.catalog).push(x.number);
+          }
+          for (const [catalog, slots] of catalogs) {
+            const heading = "فهرست گوگل · کلید " + slots.join(", ") +
+              "\nتوکن‌های گزارش به ترتیب ورودی، خروجی، تفکر و مجموع هستند.\n";
+            for (let i = 0; i < catalog.length; i += 3600)
+              await tg.page(this.admin, heading + catalog.slice(i, i + 3600),
+                [[b("مدل و کلیدها", "admAI")]]);
+          }
+        }
         tokens = checks.reduce((sum, c) => sum + c.tokens, 0);
         result =
           "PROBE_" +
