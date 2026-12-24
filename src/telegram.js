@@ -46,6 +46,10 @@ export function commands(lang = "fa", admin = false) {
             command: "admin",
             description: t("مدیریت استودیو", "Studio administration"),
           },
+          {
+            command: "members",
+            description: t("اعضا و آمار فعالیت", "Members and activity"),
+          },
         ]
       : []),
   ];

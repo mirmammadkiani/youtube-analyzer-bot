@@ -1,4 +1,5 @@
 import { groupPanel } from "./groups.js";
+import { members } from "./members.js";
 import { reports } from "./reports.js";
 import { quotaSnapshot } from "./sources.js";
 import { b, esc, count, link } from "./telegram.js";
@@ -17,19 +18,11 @@ const num = (s) => {
   const v = s.replace(/[۰-۹٠-٩]/g, (c) => String(c.charCodeAt(0) & 15));
   return /^\d+$/.test(v) && Number.isSafeInteger(+v) ? +v : 0;
 };
-const who = (u) =>
-  (u.name || "کاربر").slice(0, 32) + (u.handle ? " · @" + u.handle : "");
-const statuses = {
-  active: "فعال",
-  blocked: "مسدود",
-  pending: "منتظر تأیید",
-  new: "مهمان",
-};
 export async function manage(c, data, input = "") {
   const { user: u, db, env, tg, page } = c;
   if (u.id !== Number(env.ADMIN_ID)) return;
   const p = db.prefs(),
-    [action, x, y] = data.split(":");
+    [action, x, y, z, order] = data.split(":");
   const q = db.q,
     one = db.one;
   const total = (sql, ...args) =>
@@ -37,70 +30,7 @@ export async function manage(c, data, input = "") {
   const show = (text, rows = []) => page(text, [...rows, back]);
   if (["admGroup", "admGroups"].includes(action))
     return groupPanel(db, show, data, tg);
-  const people = (filter = "active", n = 0) => {
-    const offset = Math.max(0, Number(n) || 0);
-    const users = q(
-      "SELECT * FROM users WHERE status=? ORDER BY seen DESC LIMIT 9 OFFSET ?",
-      filter,
-      offset,
-    );
-    const nav = [];
-    if (offset) nav.push(b("قبلی", "admPeople:" + filter + ":" + (offset - 8)));
-    if (users.length > 8)
-      nav.push(b("بعدی", "admPeople:" + filter + ":" + (offset + 8)));
-    return show(
-      "<b>اعضا  /  " +
-        statuses[filter] +
-        "</b>  ·  " +
-        total("users WHERE status=?", filter) +
-        " نفر",
-      [
-        [
-          b("فعال", "admPeople:active"),
-          b("در انتظار", "admPeople:pending"),
-          b("مسدود", "admPeople:blocked"),
-        ],
-        [b("جست‌وجو یا افزودن با شناسه", "admInput:find", "primary")],
-        ...users
-          .slice(0, 8)
-          .map((m) => [b(who(m) + "  ·  " + m.id, "admUser:" + m.id)]),
-        nav,
-      ],
-    );
-  };
-  const card = (id) => {
-    const m = db.user(id) || { id, name: "کاربر جدید", status: "new" };
-    const rows = [];
-    if (id !== u.id) {
-      rows.push(
-        m.status === "active"
-          ? [b("قطع دسترسی", "admBlock:" + id, "danger")]
-          : [
-              b("فعال کردن", "admGrant:" + id, "success"),
-              ...(m.status === "pending"
-                ? [b("رد درخواست", "admBlock:" + id, "danger")]
-                : []),
-            ],
-      );
-      rows.push([b("ارسال پیام", "admInput:reply:" + id)]);
-    }
-    rows.push([b("فهرست اعضا", "admPeople:active")]);
-    return show(
-      "<b>" +
-        esc(who(m)) +
-        "</b>\n<code>" +
-        id +
-        "</code>  ·  " +
-        statuses[m.status] +
-        "\n\nدرخواست‌های امروز  " +
-        count(db.day(id)) +
-        "\nشروع ربات  " +
-        count(m.starts || 0) +
-        "\nتحلیل‌های نسخه قبل  " +
-        count(m.prior || 0),
-      rows,
-    );
-  };
+  const { people, card, search } = members(c, show);
   if (data === "adm") {
     db.state(u.id);
     return page(
@@ -135,8 +65,14 @@ export async function manage(c, data, input = "") {
       ],
     );
   }
-  if (action === "admPeople") return people(x, y);
-  if (action === "admUser" && num(x)) return card(num(x));
+  if (action === "admPeople") return people(x, y, z);
+  if (action === "admUser" && num(x)) return card(num(x), y, z, order);
+  if (action === "admMemberToggle" && ["0", "1"].includes(x)) {
+    db.set("prefs", { ...p, notifyMembers: x === "1" });
+    if (x === "0")
+      db.q("UPDATE events SET pending=0 WHERE category='member' AND pending=1");
+    return people();
+  }
   if (
     ["admGrant", "admBan", "admBlock"].includes(action) &&
     num(x) &&
@@ -167,7 +103,7 @@ export async function manage(c, data, input = "") {
     db.state(u.id, "admText:" + x + ":" + (y || ""));
     return show(
       {
-        find: "شناسه عددی تلگرام را بفرست.",
+        find: "نام، بخشی از نام، یوزرنیم یا شناسهٔ عددی تلگرام رو بفرست.",
         reply: "متن پاسخ را بفرست.",
         donate: "نشانی با https را بفرست.",
         notice: "متن پیام را بفرست. قبل از ارسال، پیش‌نمایش را می‌بینی.",
@@ -178,6 +114,7 @@ export async function manage(c, data, input = "") {
   if (action === "admText" && input) {
     db.state(u.id);
     if (x === "find" && num(input)) return card(num(input));
+    if (x === "find") return search(input);
     if (x === "reply" && num(y) && input.length <= 3000) {
       await tg.page(num(y), "✉️  <b>پیام پشتیبانی</b>\n\n" + esc(input), [
         [b("پاسخ", "support")],
@@ -258,7 +195,7 @@ export async function manage(c, data, input = "") {
         state.counts
           .map((n, i) => "کلید " + count(i + 1) + "  ·  " + count(n))
           .join("\n") +
-          "\nنوبت پایه پیش از بررسی عملکرد  " +
+        "\nنوبت پایه پیش از بررسی عملکرد  " +
         count(state.next + 1)
       : "";
     return show(
@@ -287,7 +224,14 @@ export async function manage(c, data, input = "") {
     );
   }
   if (
-    ["admListModels", "admProbe38", "admProbe", "admProbeAll", "admProbeLite", "admCatalog"].includes(data)
+    [
+      "admListModels",
+      "admProbe38",
+      "admProbe",
+      "admProbeAll",
+      "admProbeLite",
+      "admCatalog",
+    ].includes(data)
   ) {
     const existing = db.active(u.id);
     if (existing.length >= 3 || existing.some((x) => x.mode === "probe"))
@@ -300,9 +244,13 @@ export async function manage(c, data, input = "") {
         mode: "probe",
         lang: "fa",
         format:
-          { admListModels: "inventory", admProbe38: "flash38", admProbeAll: "all", admProbeLite: "lite", admCatalog: "catalog" }[
-            data
-          ] || "txt",
+          {
+            admListModels: "inventory",
+            admProbe38: "flash38",
+            admProbeAll: "all",
+            admProbeLite: "lite",
+            admCatalog: "catalog",
+          }[data] || "txt",
       },
       true,
     ).id;
@@ -444,14 +392,14 @@ export async function manage(c, data, input = "") {
   }
   if (
     action === "admNotify" &&
-    ["notifyJobs", "notifyAI", "monitor"].includes(x) &&
+    ["notifyJobs", "notifyAI", "notifyMembers", "monitor"].includes(x) &&
     ["0", "1"].includes(y)
   ) {
     db.set("prefs", { ...p, [x]: y === "1" });
     if (y === "0" && x !== "monitor")
       db.q(
         "UPDATE events SET pending=0 WHERE pending=1 AND category=?",
-        x === "notifyJobs" ? "job" : "ai",
+        x === "notifyJobs" ? "job" : x === "notifyMembers" ? "member" : "ai",
       );
     return reports(c, "admStats:" + data.split(":")[3], show);
   }

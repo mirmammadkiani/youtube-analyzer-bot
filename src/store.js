@@ -7,6 +7,7 @@ const defaults = {
   generation: true,
   fallback: true,
   notifyJobs: true,
+  notifyMembers: true,
   notifyAI: true,
   monitor: true,
   model: "hydrogen",
@@ -46,6 +47,19 @@ export class Store {
       CREATE TRIGGER IF NOT EXISTS group_job_cleanup AFTER DELETE ON jobs BEGIN DELETE FROM group_requests WHERE job=OLD.id; END;
       CREATE INDEX IF NOT EXISTS queue ON jobs(status,id);
       CREATE INDEX IF NOT EXISTS activity ON jobs(uid,created);
+      CREATE TABLE IF NOT EXISTS joined_members(uid INTEGER PRIMARY KEY, joined INTEGER);
+      CREATE TABLE IF NOT EXISTS archived_counts(
+        uid INTEGER, mode TEXT, grouped INTEGER, n INTEGER, PRIMARY KEY(uid,mode,grouped)
+      );
+      CREATE TRIGGER IF NOT EXISTS archive_success BEFORE DELETE ON jobs
+        WHEN OLD.status='done' AND OLD.mode!='probe'
+        BEGIN
+          INSERT INTO archived_counts(uid,mode,grouped,n)
+          SELECT CASE WHEN OLD.uid>0 THEN OLD.uid ELSE g.owner END,OLD.mode,OLD.uid<0,1
+          FROM (SELECT 1) LEFT JOIN group_requests g ON g.job=OLD.id
+          WHERE OLD.uid>0 OR g.owner>0
+          ON CONFLICT(uid,mode,grouped) DO UPDATE SET n=n+1;
+        END;
       CREATE TABLE IF NOT EXISTS articles(job INTEGER PRIMARY KEY,model TEXT,body TEXT);
       CREATE TABLE IF NOT EXISTS ratings(job INTEGER PRIMARY KEY,positive INTEGER);
       CREATE TRIGGER IF NOT EXISTS forget_article AFTER DELETE ON jobs BEGIN
@@ -189,11 +203,31 @@ export class Store {
     );
   }
   grant(id, status) {
+    const before = this.user(id)?.status;
     this.q(
       "INSERT INTO users(id,status) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,state=''",
       id,
       status,
     );
+    if (before !== status && (status === "pending" || status === "active")) {
+      const now = Date.now();
+      const pending = status === "pending";
+      const first =
+        !pending &&
+        this.one(
+          "INSERT OR IGNORE INTO joined_members VALUES(?,?) RETURNING uid",
+          id,
+          now,
+        );
+      if (pending || (first && before !== "blocked"))
+        this.q(
+          "INSERT INTO events(created,category,payload,pending) VALUES(?,?,?,?)",
+          now,
+          pending ? "pending" : "member",
+          JSON.stringify({ uid: id }),
+          Number(pending || this.prefs().notifyMembers),
+        );
+    }
     if (status !== "active")
       this.q(
         "UPDATE jobs SET status='cancelled',finished=? WHERE uid=? AND status IN ('running','queued')",
@@ -388,6 +422,10 @@ export class Store {
   }
   prune() {
     const now = Date.now();
+    this.q(
+      "DELETE FROM settings WHERE key LIKE 'memberSearch:%' AND json_extract(value,'$.until')<?",
+      now,
+    );
     this.q("DELETE FROM group_menus WHERE created<?", now - 1800000);
     this.q("DELETE FROM events WHERE created<?", now - 7 * 86400000);
     this.q("DELETE FROM documents WHERE expires<=?", now);

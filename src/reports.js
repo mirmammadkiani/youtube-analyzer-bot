@@ -41,6 +41,27 @@ const time = (ms) =>
   });
 function line(db, event) {
   const e = JSON.parse(event.payload);
+  if (["member", "pending"].includes(event.category)) {
+    const m = db.user(e.uid);
+    const label =
+      event.category === "pending" ? "درخواست عضویت" : "🎉 عضو جدید";
+    return (
+      "<b>" +
+      label +
+      "</b>  ·  " +
+      time(event.created) +
+      "\n" +
+      esc(
+        (m?.name || "کاربر")
+          .replace(/[\r\n\u202a-\u202e\u2066-\u2069]/g, " ")
+          .slice(0, 42),
+      ) +
+      (m?.handle ? "  ·  @" + esc(m.handle.slice(0, 32)) : "") +
+      "\n<code>" +
+      e.uid +
+      "</code>"
+    );
+  }
   if (event.category === "job") {
     const owner =
       e.uid < 0
@@ -88,21 +109,44 @@ function line(db, event) {
 export async function flush(studio) {
   if (studio.sendingReports) return;
   const { db, tg, admin } = studio;
-  const rows = db.q("SELECT * FROM events WHERE pending=1 ORDER BY id LIMIT 8");
+  const rows = db.q(
+    "SELECT * FROM events WHERE pending=1 ORDER BY category IN ('pending','member') DESC,id LIMIT 8",
+  );
   if (!rows.length) return;
   studio.sendingReports = true;
   try {
     const p = db.prefs();
-    const lines = rows
-      .filter((e) => (e.category === "job" ? p.notifyJobs : p.notifyAI))
-      .map((e) => line(db, e));
+    const visible = rows.filter((e) =>
+      e.category === "pending"
+        ? db.user(JSON.parse(e.payload).uid)?.status === "pending"
+        : e.category === "member"
+          ? p.notifyMembers
+          : e.category === "job"
+            ? p.notifyJobs
+            : p.notifyAI,
+    );
+    const lines = visible.map((e) => line(db, e));
+    const controls = visible
+      .filter((e) => ["pending", "member"].includes(e.category))
+      .map((e) => {
+        const id = JSON.parse(e.payload).uid;
+        return [
+          ...(e.category === "pending"
+            ? [b("پذیرش", "admGrant:" + id, "success")]
+            : []),
+          b("پروفایل " + id, "admUser:" + id),
+        ];
+      });
     if (lines.length)
       await tg.page(admin, "<b>گزارش استودیو</b>\n\n" + lines.join("\n\n"), [
+        ...controls,
         [b("گزارش عملکرد", "admStats")],
       ]);
     db.q(
-      "UPDATE events SET pending=0 WHERE pending=1 AND id<=?",
-      rows.at(-1).id,
+      "UPDATE events SET pending=0 WHERE id IN (" +
+        rows.map(() => "?").join(",") +
+        ")",
+      ...rows.map((row) => row.id),
     );
   } catch {
     /* Retry on maintenance without failing the user's task. */
@@ -302,6 +346,7 @@ export function reports(c, data, show) {
       [b("وضعیت مدل‌ها و کلیدها", "admHealth", "primary")],
       [b("سرعت و پایداری کلیدها", "admSpeed")],
       [toggle("notifyJobs", "اعلان کاربر"), toggle("notifyAI", "اعلان مدل")],
+      [toggle("notifyMembers", "اعلان عضو جدید")],
       [toggle("monitor", "پایش دوره‌ای مدل‌ها")],
     ],
   );

@@ -106,7 +106,7 @@ export class Studio {
     await this.tg.call("setChatMenuButton", {
       menu_button: { type: "commands" },
     });
-    this.db.set("menu3", true);
+    this.db.set("menu4", true);
   }
   async wake() {
     const alarm = await this.ctx.storage.getAlarm();
@@ -125,7 +125,7 @@ export class Studio {
       db.prune();
       await checkCatalog(this.env).catch(() => {});
       await flush(this);
-      if (!db.get("menu3")) await this.sync().catch(() => {});
+      if (!db.get("menu4")) await this.sync().catch(() => {});
       if (
         db.one("SELECT 1 FROM jobs WHERE status IN ('queued','running')") ||
         db.one("SELECT 1 FROM notices WHERE status='active'")
@@ -200,18 +200,27 @@ export class Studio {
     const mid = update.callback_query ? msg.message_id : undefined;
     const page = (text, rows, preview) =>
       tg.page(user.id, text, rows, mid, preview);
-    await route(
-      {
-        db,
-        env,
-        tg,
-        user,
-        page,
-        wake: () => this.wake(),
-        sync: () => this.sync(),
-      },
-      update,
-    );
+    try {
+      await route(
+        {
+          db,
+          env,
+          tg,
+          user,
+          page,
+          wake: () => this.wake(),
+          sync: () => this.sync(),
+        },
+        update,
+      );
+    } finally {
+      if (
+        db.one(
+          "SELECT 1 FROM events WHERE pending=1 AND category IN ('pending','member') LIMIT 1",
+        )
+      )
+        this.ctx.waitUntil(flush(this));
+    }
   }
   async alarm() {
     if (this.busy) return;

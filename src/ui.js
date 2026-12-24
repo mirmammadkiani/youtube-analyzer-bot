@@ -134,6 +134,7 @@ export async function route(c, update) {
       "/updates": "updates",
       "/cancel": "home",
       "/admin": "adm",
+      "/members": "admPeople:active",
       "/quota": "admAI",
       "/logs": "admStats",
       "/broadcast": "admNews",
@@ -188,22 +189,6 @@ export async function route(c, update) {
         );
       if (u.status !== "pending") {
         db.grant(u.id, "pending");
-        await tg
-          .page(
-            Number(env.ADMIN_ID),
-            "درخواست عضویت\n<b>" +
-              esc(u.name) +
-              "</b>  ·  <code>" +
-              u.id +
-              "</code>",
-            [
-              [
-                b("پذیرش", "admGrant:" + u.id, "success"),
-                b("بررسی", "admUser:" + u.id),
-              ],
-            ],
-          )
-          .catch(() => {});
       }
       return page(
         t(

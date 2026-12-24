@@ -334,6 +334,114 @@ test("access and webhook verification", async (t) => {
   delete f.env.WEBHOOK_SECRET;
   assert.equal(await f.run("home"), 503);
 });
+test("members are admin-only, searchable and retain analysis counts across cleanup", async (t) => {
+  const f = await app(t);
+  const db = f.store;
+  db.q("UPDATE users SET name=?,handle=? WHERE id=2", "کیا <تست>", "Kia_User");
+  const old = Date.now() - 31 * 86400000;
+  for (const [uid, mode, status, finished] of [
+    [2, "quick", "done", old],
+    [-10, "deep", "done", old],
+    [2, "timeline", "done", Date.now()],
+    [2, "sub", "done", Date.now()],
+    [2, "deep", "failed", Date.now()],
+    [2, "ask", "done", Date.now()],
+    [2, "probe", "done", Date.now()],
+  ]) {
+    const row = db.one(
+      "INSERT INTO jobs(uid,mode,status,title,question,finished,created) VALUES(?,?,?,'PRIVATE TITLE','PRIVATE TEXT',?,?) RETURNING id",
+      uid,
+      mode,
+      status,
+      finished,
+      finished,
+    );
+    if (uid < 0)
+      db.q("INSERT INTO group_requests VALUES(?,?,2,0)", row.id, uid);
+  }
+  for (let i = 0; i < 2; i++) {
+    await f.run({ text: "/members" }, 1);
+    assert.match(f.last().text, /اعضا/);
+    await f.run("admPeople:active:0:top", 1);
+    const button = f
+      .last()
+      .reply_markup.inline_keyboard.flat()
+      .find((x) => x.callback_data?.startsWith("admUser:2:"));
+    assert.match(button.text, /۹ تحلیل/);
+    await f.run(button.callback_data, 1);
+    assert.match(f.last().text, /ثبت‌شده  ·  ۹/);
+    assert.match(f.last().text, /خصوصی  ۲  ·  گروه  ۱/);
+    assert.match(f.last().text, /تحلیل موفق ۳۰ روز اخیر  ·  ۱/);
+    assert.match(f.last().text, /پرسش  ·  ۱/);
+    assert.doesNotMatch(f.last().text, /PRIVATE/);
+    db.prune();
+  }
+  for (const text of ["کیا", "@kia_user", "۲"]) {
+    await f.run("admInput:find", 1);
+    await f.run({ text }, 1);
+    assert.match(JSON.stringify(f.last()), /کیا/);
+  }
+  await f.run("admUser:2", 3);
+  assert.doesNotMatch(JSON.stringify(f.last()), /Kia_User|تحلیل موفق/);
+});
+test("free registration alerts admin once, independent of Gemini and job reports", async (t) => {
+  const f = await app(t);
+  f.store.set("prefs", {
+    ...f.store.prefs(),
+    approval: false,
+    notifyJobs: false,
+    notifyAI: false,
+  });
+  await f.run({ text: "/start" }, 30);
+  await f.run({ text: "/start" }, 30);
+  await f.run("admGrant:30", 1);
+  await f.run("admBan:30", 1);
+  await f.run("admGrant:30", 1);
+  const notices = () => f.calls.filter((x) => x.text?.includes("🎉 عضو جدید"));
+  assert.equal(notices().length, 1);
+  assert.equal(notices()[0].chat_id, 1);
+  assert.match(notices()[0].text, /&lt;User&gt;/);
+  assert.ok(
+    notices()[0]
+      .reply_markup.inline_keyboard.flat()
+      .some((b) => b.callback_data === "admUser:30"),
+  );
+  await f.run("admMemberToggle:0", 1);
+  await f.run("home", 31);
+  assert.equal(notices().length, 1);
+  await f.run("admMemberToggle:1", 2);
+  assert.equal(f.store.prefs().notifyMembers, false);
+});
+test("pending membership survives Telegram failure and approval gets a distinct notice", async (t) => {
+  const f = await app(t);
+  const page = f.room.tg.page.bind(f.room.tg);
+  let fail = true;
+  f.room.tg.page = async (...args) => {
+    if (fail && args[0] === 1) {
+      fail = false;
+      throw Error("TG_NETWORK");
+    }
+    return page(...args);
+  };
+  await f.run("join", 39);
+  assert.equal(
+    f.store.one("SELECT pending FROM events WHERE category='pending'").pending,
+    1,
+  );
+  await f.run("home", 39);
+  assert.equal(
+    f.store.one("SELECT pending FROM events WHERE category='pending'").pending,
+    0,
+  );
+  assert.ok(
+    f.calls.some((x) => x.chat_id === 1 && x.text?.includes("درخواست عضویت")),
+  );
+  await f.run("admGrant:39", 1);
+  assert.ok(
+    f.calls.some((x) => x.chat_id === 1 && x.text?.includes("🎉 عضو جدید")),
+  );
+});
+
 test("registration, review, ban, reopen and legacy revocations", async (t) => {
   const f = await app(t);
   await f.run("join", 3);
